@@ -7,7 +7,7 @@ play_as = "lucia"
 enabled = true
 remember = false
 from = "lucia"
-to = "glb:Holo.glb"
+to = "glb:HoloFull.glb"
 rig = "humanoid"
 native_mesh = true
 debug = false
@@ -46,3 +46,6 @@ native_spare_low = true
 
 # Draw Holo over the finished frame when the in-game swap fails (off: the character stays as the game draws it).
 overlay_fallback = false
+
+# Private mesh room above the outfit part's own buffers (needed for HoloFull's 19,545 triangles).
+native_room_scale = 4
