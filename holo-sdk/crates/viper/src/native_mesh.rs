@@ -5244,6 +5244,9 @@ impl NativePedMeshSwap {
                     "native_mesh: multi part comp[{}] verts={} tris={} vb {}/{} md {}/{}",
                     cand.idx, order.len(), tris.len(), vb.bytes.len(), vb_len, md_bytes, md_len
                 );
+                // Private buffers may outgrow the host's (native_room_scale); in-place ones may not.
+                let grow = if motion_pair.is_some() { room_scale() } else { 1.0 };
+                let (vb_len, md_len) = ((vb_len as f32 * grow) as usize, (md_len as f32 * grow) as usize);
                 if vb.bytes.len() > vb_len || md_bytes > md_len {
                     let fit = (vb_len as f32 / vb.bytes.len() as f32).min(md_len as f32 / md_bytes as f32);
                     scale[ci] *= fit * 0.95;
