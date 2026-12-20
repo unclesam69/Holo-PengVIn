@@ -156,7 +156,7 @@ pub fn model_hash_from_name(name: &str) -> Option<u64> {
     buf[..name.len()].copy_from_slice(name.as_bytes());
     // SAFETY: signature checked; the function only reads the NUL-terminated string.
     Some(unsafe {
-        let func: unsafe extern "C" fn(*const u8) -> u64 = core::mem::transmute(f);
+        let func: unsafe extern "win64" fn(*const u8) -> u64 = core::mem::transmute(f);
         func(buf.as_ptr())
     })
 }

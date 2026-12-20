@@ -96,7 +96,7 @@ pub fn supported() -> bool {
 /// # Safety
 /// `ped` must be a live `CPed`; [`supported`] must be true.
 unsafe fn comp27(ped: usize) -> usize {
-    let f: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(GET_COMP27.rva));
+    let f: extern "win64" fn(u32) -> usize = core::mem::transmute(game_addr(GET_COMP27.rva));
     let c = f(entity_id(ped));
     if plausible(c) {
         c
@@ -155,9 +155,9 @@ pub fn follow(original: usize, stand_in: usize) -> Follow {
         if mine != 0 {
             return Follow::Idle;
         }
-        let set_ref: extern "C" fn(usize, usize) = core::mem::transmute(game_addr(SET_SOUND_REF.rva));
-        let set_talking: extern "C" fn(usize, u8) = core::mem::transmute(game_addr(SET_TALKING.rva));
-        let resync: extern "C" fn(usize) = core::mem::transmute(game_addr(RESYNC.rva));
+        let set_ref: extern "win64" fn(usize, usize) = core::mem::transmute(game_addr(SET_SOUND_REF.rva));
+        let set_talking: extern "win64" fn(usize, u8) = core::mem::transmute(game_addr(SET_TALKING.rva));
+        let resync: extern "win64" fn(usize) = core::mem::transmute(game_addr(RESYNC.rva));
         set_ref(sc + SOUND_REF, line);
         set_talking(sc, 1);
         resync(sc);
@@ -193,7 +193,7 @@ pub fn probe(original: usize, stand_in: usize) -> Option<(usize, u8, u8, usize, 
         let os = rd::<usize>(oc + SOUND_REF);
         let mark = if plausible(os) { rd::<u8>(os + SOUND_MARK) } else { 0 };
         // The face's talk clip (component 28 `+0xC00`, `sub_1451DC340` gets component 28).
-        let c28: extern "C" fn(usize) -> usize = core::mem::transmute(game_addr(0x051D_C340));
+        let c28: extern "win64" fn(usize) -> usize = core::mem::transmute(game_addr(0x051D_C340));
         let talk = |p: usize| {
             let f = c28(p);
             if plausible(f) {
@@ -279,7 +279,7 @@ fn idle_supported() -> bool {
 /// # Safety
 /// `ped` must be a live `CPed`; [`idle_supported`] must be true.
 unsafe fn comp28(ped: usize) -> usize {
-    let f: extern "C" fn(usize) -> usize = core::mem::transmute(game_addr(GET_COMP28.rva));
+    let f: extern "win64" fn(usize) -> usize = core::mem::transmute(game_addr(GET_COMP28.rva));
     let c = f(ped);
     if plausible(c) {
         c
@@ -333,7 +333,7 @@ pub fn follow_idle(original: usize, stand_in: usize, given: IdleGiven, now: u64)
         if want == given.clip && now < given.at + IDLE_RETRY_MS {
             return given;
         }
-        let set: extern "C" fn(usize, usize, usize) = core::mem::transmute(game_addr(SET_IDLE_CLIP.rva));
+        let set: extern "win64" fn(usize, usize, usize) = core::mem::transmute(game_addr(SET_IDLE_CLIP.rva));
         set(sc, want, 0);
         IdleGiven { clip: want, at: now }
     }

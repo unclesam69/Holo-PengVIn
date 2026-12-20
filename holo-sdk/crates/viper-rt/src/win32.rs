@@ -53,21 +53,21 @@ const _: () = {
 };
 
 /// Resolved host Win32 function pointers.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
 pub struct Win32Api {
-    pub virtual_alloc: unsafe extern "system" fn(*const c_void, usize, u32, u32) -> *mut c_void,
-    pub virtual_free: unsafe extern "system" fn(*mut c_void, usize, u32) -> i32,
-    pub virtual_protect: unsafe extern "system" fn(*const c_void, usize, u32, *mut u32) -> i32,
-    pub flush_instruction_cache: unsafe extern "system" fn(Handle, *const c_void, usize) -> i32,
-    pub get_current_process: unsafe extern "system" fn() -> Handle,
-    pub get_current_process_id: unsafe extern "system" fn() -> u32,
-    pub get_environment_variable_w: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32,
-    pub get_async_key_state: unsafe extern "system" fn(i32) -> i16,
-    pub get_foreground_window: unsafe extern "system" fn() -> Hwnd,
-    pub get_window_thread_process_id: unsafe extern "system" fn(Hwnd, *mut u32) -> u32,
-    pub get_window_long_ptr_w: unsafe extern "system" fn(Hwnd, i32) -> isize,
-    pub set_window_long_ptr_w: unsafe extern "system" fn(Hwnd, i32, isize) -> isize,
-    pub call_window_proc_w: unsafe extern "system" fn(isize, Hwnd, u32, usize, isize) -> isize,
+    pub virtual_alloc: unsafe extern "win64" fn(*const c_void, usize, u32, u32) -> *mut c_void,
+    pub virtual_free: unsafe extern "win64" fn(*mut c_void, usize, u32) -> i32,
+    pub virtual_protect: unsafe extern "win64" fn(*const c_void, usize, u32, *mut u32) -> i32,
+    pub flush_instruction_cache: unsafe extern "win64" fn(Handle, *const c_void, usize) -> i32,
+    pub get_current_process: unsafe extern "win64" fn() -> Handle,
+    pub get_current_process_id: unsafe extern "win64" fn() -> u32,
+    pub get_environment_variable_w: unsafe extern "win64" fn(*const u16, *mut u16, u32) -> u32,
+    pub get_async_key_state: unsafe extern "win64" fn(i32) -> i16,
+    pub get_foreground_window: unsafe extern "win64" fn() -> Hwnd,
+    pub get_window_thread_process_id: unsafe extern "win64" fn(Hwnd, *mut u32) -> u32,
+    pub get_window_long_ptr_w: unsafe extern "win64" fn(Hwnd, i32) -> isize,
+    pub set_window_long_ptr_w: unsafe extern "win64" fn(Hwnd, i32, isize) -> isize,
+    pub call_window_proc_w: unsafe extern "win64" fn(isize, Hwnd, u32, usize, isize) -> isize,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -448,8 +448,8 @@ mod imp {
         unsafe { (api.get_current_process_id)() }
     }
 
-    type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
-    type LoadLibraryWFn = unsafe extern "system" fn(*const u16) -> *const u8;
+    type XInputGetStateFn = unsafe extern "win64" fn(u32, *mut XInputState) -> u32;
+    type LoadLibraryWFn = unsafe extern "win64" fn(*const u16) -> *const u8;
 
     // 0 = uninit, 1 = initializing, 2 = ready, 3 = unavailable
     static XINPUT_INIT: AtomicU8 = AtomicU8::new(0);
@@ -526,7 +526,13 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[cfg(target_os = "linux")]
+#[path = "win32_linux.rs"]
+mod imp;
+#[cfg(target_os = "linux")]
+pub use imp::{set_host, LinuxHost};
+
+#[cfg(not(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux")))]
 mod imp {
     use super::*;
 
@@ -581,7 +587,7 @@ mod imp {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
 pub use imp::api;
 pub use imp::{
     async_key_down, call_window_proc, current_process_id, env_var, find_export, find_module,

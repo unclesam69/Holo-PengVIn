@@ -123,7 +123,7 @@ unsafe fn kick(intel: usize) -> bool {
     if !plausible(vt) {
         return false;
     }
-    let f: extern "C" fn(usize) = core::mem::transmute(rd::<usize>(vt + tt::VT_KICK));
+    let f: extern "win64" fn(usize) = core::mem::transmute(rd::<usize>(vt + tt::VT_KICK));
     f(obj);
     true
 }
@@ -214,7 +214,7 @@ pub unsafe fn give_gun_parent(ped: usize) -> Result<usize, GiveError> {
         return Err(GiveError::PoolFull);
     }
     game_fn!(g::TASK18_CTOR, fn(usize, *const u8))(mem, params.ptr());
-    let set: extern "C" fn(usize, usize, u32) = core::mem::transmute(set_task);
+    let set: extern "win64" fn(usize, usize, u32) = core::mem::transmute(set_task);
     set(tree, mem, tt::PRIORITY_SCRIPT);
     kick(intel);
     Ok(mem)

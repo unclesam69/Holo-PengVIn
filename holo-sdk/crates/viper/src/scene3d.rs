@@ -157,9 +157,9 @@ impl Instance {
     }
 }
 
-type SubmitFn = unsafe extern "C" fn(*const SceneCamera, *const Instance, u32);
-type RegisterGlbFn = unsafe extern "C" fn(u32, *const u8, usize) -> i32;
-type ClearFn = unsafe extern "C" fn();
+type SubmitFn = unsafe extern "win64" fn(*const SceneCamera, *const Instance, u32);
+type RegisterGlbFn = unsafe extern "win64" fn(u32, *const u8, usize) -> i32;
+type ClearFn = unsafe extern "win64" fn();
 
 // Sentinel 1 = already resolved and absent; 0 = unresolved; >1 = function pointer.
 static SUBMIT_PTR: AtomicUsize = AtomicUsize::new(0);

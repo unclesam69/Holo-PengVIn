@@ -484,10 +484,10 @@ pub fn read_gameinput() -> Option<GameInputGamepad> {
     // 0 = not tried, 1 = being created, 2 = ready, 3 = unavailable.
     static STATE: AtomicU8 = AtomicU8::new(0);
     static GAME_INPUT: AtomicUsize = AtomicUsize::new(0);
-    type Create = unsafe extern "system" fn(*mut usize) -> i32;
-    type CurrentReading = unsafe extern "system" fn(usize, u32, usize, *mut usize) -> i32;
-    type GamepadState = unsafe extern "system" fn(usize, *mut GameInputGamepad) -> bool;
-    type Release = unsafe extern "system" fn(usize) -> u32;
+    type Create = unsafe extern "win64" fn(*mut usize) -> i32;
+    type CurrentReading = unsafe extern "win64" fn(usize, u32, usize, *mut usize) -> i32;
+    type GamepadState = unsafe extern "win64" fn(usize, *mut GameInputGamepad) -> bool;
+    type Release = unsafe extern "win64" fn(usize) -> u32;
     const KIND_GAMEPAD: u32 = 0x0004_0000;
     match STATE.load(Ordering::Acquire) {
         2 => {}

@@ -228,7 +228,7 @@ mod imp {
     /// 0 unchecked, 1 code matches, 2 it does not (never retried).
     static CODE: AtomicU8 = AtomicU8::new(0);
 
-    type SetFn = unsafe extern "C" fn(*mut u8, *const u8) -> bool;
+    type SetFn = unsafe extern "win64" fn(*mut u8, *const u8) -> bool;
 
     fn user(p: usize) -> bool {
         (USER_MIN..=USER_MAX).contains(&p)

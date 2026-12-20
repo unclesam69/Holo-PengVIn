@@ -170,7 +170,7 @@ pub unsafe fn invoke(handler: usize, args: &Args, result_slots: u32) -> Results 
         arg_count: args.len as u32,
         result_count: result_slots.min(MAX_RESULT as u32),
     };
-    let f: extern "C" fn(*mut Ctx) = core::mem::transmute(handler);
+    let f: extern "win64" fn(*mut Ctx) = core::mem::transmute(handler);
     f(&mut ctx);
     r
 }
@@ -442,7 +442,7 @@ mod tests {
 
     /// A stand-in handler with the game's shape: stores its hash on a negative count, adds its
     /// two int arguments and writes a vector result.
-    extern "C" fn fake(ctx: *mut Ctx) {
+    extern "win64" fn fake(ctx: *mut Ctx) {
         unsafe {
             let c = &mut *ctx;
             if (c.arg_count as i32) < 0 {
@@ -459,7 +459,7 @@ mod tests {
     fn invoke_builds_the_context() {
         let mut a = Args::new();
         a.i32(40).i32(2);
-        let r = unsafe { invoke(fake as extern "C" fn(*mut Ctx) as usize, &a, 1) };
+        let r = unsafe { invoke(fake as extern "win64" fn(*mut Ctx) as usize, &a, 1) };
         assert_eq!(r.i32(), 42);
         assert_eq!(r.0[1], 2 | 1 << 32, "counts in slots");
         assert_eq!(a.slots(), &[40, 2], "the caller's arguments are not written");

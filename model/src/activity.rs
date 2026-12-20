@@ -50,7 +50,7 @@ fn tree(ped: &Ped<'_>) -> usize {
     // SAFETY: a live ped (from a handle this frame); the intelligence lookup is the game's own,
     // its bytes checked by `gun::supported`.
     unsafe {
-        let intel_of: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(g::PED_INTELLIGENCE.rva));
+        let intel_of: extern "win64" fn(u32) -> usize = core::mem::transmute(game_addr(g::PED_INTELLIGENCE.rva));
         let intel = intel_of(entity_id(p));
         if !plausible(intel) {
             return 0;
@@ -67,7 +67,7 @@ fn tree(ped: &Ped<'_>) -> usize {
 fn intelligence(ped: &Ped<'_>) -> usize {
     // SAFETY: as in `tree`.
     unsafe {
-        let intel_of: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(g::PED_INTELLIGENCE.rva));
+        let intel_of: extern "win64" fn(u32) -> usize = core::mem::transmute(game_addr(g::PED_INTELLIGENCE.rva));
         intel_of(entity_id(ped.entity().address()))
     }
 }
@@ -279,7 +279,7 @@ pub fn copy_as(from: &Ped<'_>, to: &Ped<'_>, prefer: Option<u32>) -> Result<Vec<
             if !plausible(vt) {
                 continue;
             }
-            let f: extern "C" fn(usize) -> usize = core::mem::transmute(rd::<usize>(vt + VT_CLONE));
+            let f: extern "win64" fn(usize) -> usize = core::mem::transmute(rd::<usize>(vt + VT_CLONE));
             f(t)
         };
         if !plausible(copy) {
@@ -292,7 +292,7 @@ pub fn copy_as(from: &Ped<'_>, to: &Ped<'_>, prefer: Option<u32>) -> Result<Vec<
         }
         // SAFETY: SetTask(tree, task, priority) of a known implementation; the tree owns the task.
         unsafe {
-            let f: extern "C" fn(usize, usize, u32) = core::mem::transmute(set);
+            let f: extern "win64" fn(usize, usize, u32) = core::mem::transmute(set);
             f(dst, copy, s as u32);
         }
         given.push((s, ty));
@@ -307,7 +307,7 @@ pub fn copy_as(from: &Ped<'_>, to: &Ped<'_>, prefer: Option<u32>) -> Result<Vec<
             let obj = intel + tt::INTEL_KICK;
             let vt = rd::<usize>(obj);
             if plausible(vt) {
-                let f: extern "C" fn(usize) = core::mem::transmute(rd::<usize>(vt + tt::VT_KICK));
+                let f: extern "win64" fn(usize) = core::mem::transmute(rd::<usize>(vt + tt::VT_KICK));
                 f(obj);
             }
         }
@@ -324,7 +324,7 @@ pub fn clear_script_task(ped: &Ped<'_>) -> bool {
     }
     // SAFETY: TaskTree_ClearSlot(tree, slot) of a live tree (its bytes checked by `gun::supported`).
     unsafe {
-        let f: extern "C" fn(usize, i32) = core::mem::transmute(game_addr(g::TASK_TREE_CLEAR_SLOT.rva));
+        let f: extern "win64" fn(usize, i32) = core::mem::transmute(game_addr(g::TASK_TREE_CLEAR_SLOT.rva));
         f(t, tt::PRIORITY_SCRIPT as i32);
     }
     true

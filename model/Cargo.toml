@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [lib]
-name = "viper_model_replacement"
+name = "holo_player_skin"
 crate-type = ["cdylib"]
 
 [dependencies]
@@ -20,15 +20,18 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 zune-jpeg = { version = "0.5", default-features = false }
 
 [profile.dev]
-panic = "abort"
+panic = "unwind"
 
 [profile.release]
-panic = "abort"
+panic = "unwind"
 opt-level = 3
 lto = true
 codegen-units = 1
 debug = false
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pengvin-mod = { path = "../../PengVIn/crates/pengvin-mod" }
 
 [features]
 # Set by the private bundle when it links this mod in (skips the standalone registration).

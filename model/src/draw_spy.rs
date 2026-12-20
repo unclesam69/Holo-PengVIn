@@ -16,9 +16,9 @@ pub static WATCH: AtomicUsize = AtomicUsize::new(0);
 pub static SEEN: [[AtomicUsize; 3]; 64] = [const { [const { AtomicUsize::new(0) }; 3] }; 64];
 pub static CALLS: AtomicUsize = AtomicUsize::new(0);
 
-type Orig = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
+type Orig = unsafe extern "win64" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
 
-unsafe extern "C" fn spy(a: usize, h: usize, ft: usize, mask: usize, e: usize, f: usize, g: usize, i: usize, j: usize, k: usize) -> usize {
+unsafe extern "win64" fn spy(a: usize, h: usize, ft: usize, mask: usize, e: usize, f: usize, g: usize, i: usize, j: usize, k: usize) -> usize {
     if viper::debug::enabled() {
         CALLS.fetch_add(1, Relaxed);
     }
@@ -60,7 +60,7 @@ pub fn uninstall() {
     if TRAMP.load(Relaxed) == 0 {
         return;
     }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
     {
         let Some(api) = viper_rt::win32::api() else { return };
         let target = viper_rt::hooks::game_base() + RVA as usize;

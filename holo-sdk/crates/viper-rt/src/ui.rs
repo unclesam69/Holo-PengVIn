@@ -17,7 +17,7 @@ use crate::link::game_addr;
 
 macro_rules! call {
     ($site:expr, fn($($a:ty),*) $(-> $r:ty)?) => {
-        core::mem::transmute::<usize, extern "C" fn($($a),*) $(-> $r)?>(game_addr($site.rva))
+        core::mem::transmute::<usize, extern "win64" fn($($a),*) $(-> $r)?>(game_addr($site.rva))
     };
 }
 
@@ -157,11 +157,11 @@ impl Release {
                     }
                 }
                 _ => {
-                    let delete: extern "C" fn(usize, u32) = core::mem::transmute(rd::<usize>(rd::<usize>(m.view)));
+                    let delete: extern "win64" fn(usize, u32) = core::mem::transmute(rd::<usize>(rd::<usize>(m.view)));
                     delete(m.view, 1);
                     if let Some(slot) = m.store_slot {
                         let store = game_addr(g::SCALEFORM_STORE);
-                        let release: extern "C" fn(usize, u32) =
+                        let release: extern "win64" fn(usize, u32) =
                             core::mem::transmute(rd::<usize>(rd::<usize>(store) + g::VT_STORE_RELEASE_SLOT as usize));
                         release(store, slot);
                     }
@@ -549,7 +549,7 @@ impl Movie {
         let alloc = call!(g::GAME_ALLOC, fn(usize) -> usize);
         let view = alloc(mv::SIZE);
         if view == 0 {
-            let release: extern "C" fn(usize, u32) = core::mem::transmute(rd::<usize>(rd::<usize>(store) + g::VT_STORE_RELEASE_SLOT as usize));
+            let release: extern "win64" fn(usize, u32) = core::mem::transmute(rd::<usize>(rd::<usize>(store) + g::VT_STORE_RELEASE_SLOT as usize));
             release(store, slot);
             return Err("out of memory");
         }
@@ -679,7 +679,7 @@ impl Movie {
         let mut out = Value::empty();
         // SAFETY: the AS3 root (checked by class); the arguments and result live across the call.
         unsafe {
-            let invoke: extern "C" fn(usize, *const c_char, *mut Value, *const Value, u32) -> bool =
+            let invoke: extern "win64" fn(usize, *const c_char, *mut Value, *const Value, u32) -> bool =
                 core::mem::transmute(rd::<usize>(rd::<usize>(root) + mv::VT_INVOKE));
             let ok = self.locked(|| invoke(root, path.as_ptr(), &mut out, vals.as_ptr(), vals.len() as u32));
             let got = out.take();
@@ -884,7 +884,7 @@ unsafe fn ui_locked<R>(mgr: usize, f: impl FnOnce() -> R) -> R {
 unsafe fn get_at(mgr: usize, root: usize, path: &str) -> Result<Out, CallError> {
     let path = CString::new(path).map_err(|_| CallError::BadPath)?;
     let mut out = Value::empty();
-    let get: extern "C" fn(usize, *mut Value, *const c_char) -> bool =
+    let get: extern "win64" fn(usize, *mut Value, *const c_char) -> bool =
         core::mem::transmute(rd::<usize>(rd::<usize>(root) + mv::VT_GET_VARIABLE));
     let ok = ui_locked(mgr, || get(root, &mut out, path.as_ptr()));
     let got = out.take();
@@ -902,7 +902,7 @@ unsafe fn get_at(mgr: usize, root: usize, path: &str) -> Result<Out, CallError> 
 unsafe fn set_at(mgr: usize, root: usize, path: &str, value: Arg<'_>) -> Result<(), CallError> {
     let path = CString::new(path).map_err(|_| CallError::BadPath)?;
     let (vals, _strings) = values(core::slice::from_ref(&value));
-    let set: extern "C" fn(usize, *const c_char, *const Value, u32) -> bool =
+    let set: extern "win64" fn(usize, *const c_char, *const Value, u32) -> bool =
         core::mem::transmute(rd::<usize>(rd::<usize>(root) + mv::VT_SET_VARIABLE));
     if ui_locked(mgr, || set(root, path.as_ptr(), vals.as_ptr(), 1)) {
         Ok(())

@@ -263,7 +263,7 @@ pub fn register_segment(slot: u32, whole_slot: u32, asset: &GlbAsset, piece: &Se
 use super::fallback_raster::{Rasterizer,extract_opaque_spans,MAX_SPANS_PER_FRAME};
 use core::sync::atomic::AtomicUsize;
 static TARGET:AtomicUsize=AtomicUsize::new(0);
-type Target=unsafe extern "C" fn(u32,u32,u32,u32,*const u8,*const [u32;3],u32)->u64;
+type Target=unsafe extern "win64" fn(u32,u32,u32,u32,*const u8,*const [u32;3],u32)->u64;
 static RASTER:SyncCell<Rasterizer>=SyncCell(UnsafeCell::new(Rasterizer::new()));
 static FIRST:AtomicBool=AtomicBool::new(true);
 fn output()->Option<Target>{

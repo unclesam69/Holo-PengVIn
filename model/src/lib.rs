@@ -59,6 +59,8 @@ mod saved;
 mod photo;
 mod soldiers;
 mod tex_decode;
+#[cfg(target_os = "linux")]
+mod pengvin;
 
 pub const MOD_VERSION: &str = "0.3.22";
 

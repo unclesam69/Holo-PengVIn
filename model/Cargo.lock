@@ -9,6 +9,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -22,6 +28,10 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
 ]
+
+[[package]]
+name = "pengvin-mod"
+version = "0.3.0"
 
 [[package]]
 name = "viper"
@@ -39,6 +49,7 @@ name = "viper-model-replacement"
 version = "0.3.22"
 dependencies = [
  "miniz_oxide",
+ "pengvin-mod",
  "viper",
  "viper-rt",
  "zune-jpeg",
@@ -48,6 +59,7 @@ dependencies = [
 name = "viper-rt"
 version = "0.2.27-beta.1"
 dependencies = [
+ "libc",
  "libm",
  "viper-layout",
 ]

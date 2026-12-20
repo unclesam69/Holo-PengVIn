@@ -81,10 +81,10 @@ static HOST: HostCell = HostCell(UnsafeCell::new(None));
 
 /// Where a loaded mod's hook entry continues once its dispatcher is done: straight back to the
 /// host, which called the entry.
-extern "C" fn resume_here() {}
+extern "win64" fn resume_here() {}
 
-type EntryFn = extern "C" fn();
-type UnloadFn = extern "C" fn() -> i32;
+type EntryFn = extern "win64" fn();
+type UnloadFn = extern "win64" fn() -> i32;
 
 /// Every hook call of the host: look at the folder now and then, then call every live mod.
 fn step() {
@@ -417,7 +417,7 @@ impl Host {
                 unsafe { core::ptr::write_volatile(slot as *mut u64, gt) };
             }
         }
-        // SAFETY: the export `viper::register!` emits, `extern "C" fn() -> i32`.
+        // SAFETY: the export `viper::register!` emits, `extern "win64" fn() -> i32`.
         let unload = unload.map(|f| unsafe { core::mem::transmute::<usize, UnloadFn>(f) });
         Ok((entry, unload, full, loader))
     }

@@ -45,7 +45,7 @@ macro_rules! game_fn {
         // SAFETY: the patcher verified the function's bytes for this build.
         // Also used inside unsafe blocks, where this inner block is redundant.
         #[allow(unused_unsafe)]
-        let f = unsafe { core::mem::transmute::<usize, extern "C" fn($($a),*) $(-> $r)?>(game_addr(s.rva)) };
+        let f = unsafe { core::mem::transmute::<usize, extern "win64" fn($($a),*) $(-> $r)?>(game_addr(s.rva)) };
         f
     }};
 }
@@ -124,7 +124,7 @@ struct Float4([f32; 4]);
 /// `ped` must be a live `CPed`.
 pub unsafe fn set_ped_position(ped: usize, p: Vec3, warp: bool) {
     let vt = rd::<usize>(ped);
-    let f: extern "C" fn(usize, *const Float4, u8, u8, u8) = core::mem::transmute(rd::<usize>(vt + g::VT_SET_POSITION as usize));
+    let f: extern "win64" fn(usize, *const Float4, u8, u8, u8) = core::mem::transmute(rd::<usize>(vt + g::VT_SET_POSITION as usize));
     let v = Float4([p.x, p.y, p.z, 0.0]);
     f(ped, &v, 1, 1, warp as u8);
 }
@@ -139,7 +139,7 @@ pub unsafe fn set_entity_position(ent: usize, p: Vec3, warp: bool) -> bool {
     if slot != game_addr(g::ENTITY_SET_POSITION.rva) && slot != game_addr(g::VEHICLE_SET_POSITION.rva) {
         return false;
     }
-    let f: extern "C" fn(usize, *const Float4, u8, u8, u8) = core::mem::transmute(slot);
+    let f: extern "win64" fn(usize, *const Float4, u8, u8, u8) = core::mem::transmute(slot);
     let v = Float4([p.x, p.y, p.z, 0.0]);
     f(ent, &v, 1, 1, warp as u8);
     true
@@ -155,7 +155,7 @@ pub unsafe fn set_entity_heading(ent: usize, h: f32) -> bool {
     if !known.iter().any(|&r| slot == game_addr(r)) {
         return false;
     }
-    let f: extern "C" fn(usize, f32) = core::mem::transmute(slot);
+    let f: extern "win64" fn(usize, f32) = core::mem::transmute(slot);
     f(ent, h);
     true
 }
@@ -166,7 +166,7 @@ pub unsafe fn set_entity_heading(ent: usize, h: f32) -> bool {
 /// `ped` must be a live `CPed`.
 pub unsafe fn set_ped_heading(ped: usize, h: f32) {
     let vt = rd::<usize>(ped);
-    let f: extern "C" fn(usize, f32) = core::mem::transmute(rd::<usize>(vt + g::VT_SET_HEADING as usize));
+    let f: extern "win64" fn(usize, f32) = core::mem::transmute(rd::<usize>(vt + g::VT_SET_HEADING as usize));
     f(ped, h);
 }
 
@@ -670,7 +670,7 @@ pub unsafe fn flip_upright(veh: usize) -> bool {
         return false;
     }
     let heading = heading(veh);
-    let set_heading: extern "C" fn(usize, f32) = core::mem::transmute(slot);
+    let set_heading: extern "win64" fn(usize, f32) = core::mem::transmute(slot);
     set_heading(veh, heading);
     game_fn!(g::VEHICLE_PLACE_ON_GROUND, fn(usize))(veh);
     true
@@ -1436,7 +1436,7 @@ pub fn create_ped(model_id: u32, at: Vec3, heading: f32) -> usize {
         let obj = rd::<usize>(base + pp::RELEASE_OBJ);
         if plausible(obj) {
             let vt = rd::<usize>(obj);
-            let rel: extern "C" fn(usize) = core::mem::transmute(rd::<usize>(vt + pp::RELEASE_OBJ_VT_SLOT));
+            let rel: extern "win64" fn(usize) = core::mem::transmute(rd::<usize>(vt + pp::RELEASE_OBJ_VT_SLOT));
             rel(obj);
         }
     }
@@ -2537,9 +2537,9 @@ pub mod gameui;
 pub unsafe fn outfit_items(h: u32) -> Option<alloc::vec::Vec<[u32; 2]>> {
     use viper_layout::game::outfit as o;
     let lock = game_addr(g::OUTFIT_LOCK);
-    let enter: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_ENTER.rva));
-    let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_LEAVE.rva));
-    let lookup: extern "C" fn(u32) -> usize = core::mem::transmute(game_addr(g::OUTFIT_LOOKUP.rva));
+    let enter: extern "win64" fn(usize) = core::mem::transmute(game_addr(g::LOCK_ENTER.rva));
+    let leave: extern "win64" fn(usize) = core::mem::transmute(game_addr(g::LOCK_LEAVE.rva));
+    let lookup: extern "win64" fn(u32) -> usize = core::mem::transmute(game_addr(g::OUTFIT_LOOKUP.rva));
     enter(lock);
     let e = lookup(h);
     let r = (e != 0).then(|| {
@@ -2563,7 +2563,7 @@ pub unsafe fn outfit_request(h: u32) -> bool {
     // Two empty 32-byte completion functors, as the game's own apply path passes.
     let done = [0u64; 4];
     let failed = [0u64; 4];
-    let f: extern "C" fn(u32, i32, *const u64, *const u64) -> bool =
+    let f: extern "win64" fn(u32, i32, *const u64, *const u64) -> bool =
         core::mem::transmute(game_addr(g::OUTFIT_REQUEST.rva));
     f(h, g::outfit::OWNER_SCRIPT, done.as_ptr(), failed.as_ptr())
 }
@@ -2578,12 +2578,12 @@ pub unsafe fn stream_ped_model_outfit(model_hash: u64, asset_hash: Option<u32>) 
     let mut ref12 = [0u8; 16];
     match asset_hash {
         None => {
-            let f: extern "C" fn(*mut u8, u64, usize) =
+            let f: extern "win64" fn(*mut u8, u64, usize) =
                 core::mem::transmute(game_addr(g::PED_DEFAULT_OUTFIT_REF.rva));
             f(ref12.as_mut_ptr(), model_hash, 0);
         }
         Some(h) => {
-            let f: extern "C" fn(*mut u8, u64, u32) =
+            let f: extern "win64" fn(*mut u8, u64, u32) =
                 core::mem::transmute(game_addr(g::PED_ASSET_OUTFIT_REF.rva));
             f(ref12.as_mut_ptr(), model_hash, h);
         }
@@ -2597,7 +2597,7 @@ pub unsafe fn stream_ped_model_outfit(model_hash: u64, asset_hash: Option<u32>) 
     let z16 = [0u8; 16];
     let z32a = [0u8; 32];
     let z32b = [0u8; 32];
-    let stream: extern "C" fn(*mut u8, *const u8, u8, *const u8, *const u8, *const u8) =
+    let stream: extern "win64" fn(*mut u8, *const u8, u8, *const u8, *const u8, *const u8) =
         core::mem::transmute(game_addr(g::OUTFIT_REF_STREAM.rva));
     stream(req12.as_mut_ptr(), ref12.as_ptr(), 0x1d, z16.as_ptr(), z32a.as_ptr(), z32b.as_ptr());
 
@@ -2989,7 +2989,7 @@ pub fn cam_director() -> usize {
 /// epilogue, which returns to our caller.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-unsafe extern "C" fn cam_create_entry(_dir: usize, _metadata: u32, _body: usize) -> i32 {
+unsafe extern "win64" fn cam_create_entry(_dir: usize, _metadata: u32, _body: usize) -> i32 {
     core::arch::naked_asm!("push rsi", "push rdi", "sub rsp, 0x28", "jmp r8")
 }
 

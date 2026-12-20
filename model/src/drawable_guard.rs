@@ -12,9 +12,9 @@ static GUARD: [[AtomicUsize; 2]; SLOTS] = [const { [const { AtomicUsize::new(0) 
 /// Patched vtables: (vtable, original slot 0).
 static VTABLES: [[AtomicUsize; 2]; 8] = [const { [const { AtomicUsize::new(0) }; 2] }; 8];
 
-type Dtor = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+type Dtor = unsafe extern "win64" fn(usize, usize, usize, usize) -> usize;
 
-unsafe extern "C" fn dtor_hook(this: usize, flags: usize, a3: usize, a4: usize) -> usize {
+unsafe extern "win64" fn dtor_hook(this: usize, flags: usize, a3: usize, a4: usize) -> usize {
     for g in &GUARD {
         if g[0].load(Relaxed) == this {
             let orig = g[1].load(Relaxed);
@@ -35,7 +35,7 @@ unsafe extern "C" fn dtor_hook(this: usize, flags: usize, a3: usize, a4: usize) 
     this
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
 fn protect_write(addr: usize, val: usize) -> bool {
     let Some(api) = viper_rt::win32::api() else { return false };
     unsafe {
@@ -50,7 +50,7 @@ fn protect_write(addr: usize, val: usize) -> bool {
     true
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[cfg(not(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux")))]
 fn protect_write(_addr: usize, _val: usize) -> bool {
     false
 }

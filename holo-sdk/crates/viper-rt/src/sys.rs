@@ -20,7 +20,7 @@ macro_rules! imp {
         let f = import(Imp::$i);
         // SAFETY: the patcher resolved this slot to the named import of the game.
         #[allow(unused_unsafe)]
-        let f = unsafe { core::mem::transmute::<usize, unsafe extern "system" fn($($a),*) $(-> $r)?>(f) };
+        let f = unsafe { core::mem::transmute::<usize, unsafe extern "win64" fn($($a),*) $(-> $r)?>(f) };
         f
     }};
 }
@@ -105,9 +105,9 @@ unsafe impl GlobalAlloc for GameHeap {
 /// # Safety
 /// `f` must be sound to run on another thread with `arg`, which must stay valid for as long as `f`
 /// uses it.
-pub unsafe fn spawn_thread(f: unsafe extern "system" fn(*mut c_void) -> u32, arg: *mut c_void) -> bool {
+pub unsafe fn spawn_thread(f: unsafe extern "win64" fn(*mut c_void) -> u32, arg: *mut c_void) -> bool {
     let h = unsafe {
-        imp!(CREATE_THREAD: fn(*mut c_void, usize, unsafe extern "system" fn(*mut c_void) -> u32, *mut c_void, u32, *mut u32) -> *mut c_void)(
+        imp!(CREATE_THREAD: fn(*mut c_void, usize, unsafe extern "win64" fn(*mut c_void) -> u32, *mut c_void, u32, *mut u32) -> *mut c_void)(
             core::ptr::null_mut(),
             0,
             f,
@@ -430,7 +430,7 @@ macro_rules! opt_imp {
             None
         } else {
             // SAFETY: the game's import slot for this name; the signature is the documented one.
-            Some(unsafe { core::mem::transmute::<usize, unsafe extern "system" fn($($a),*) $(-> $r)?>(f) })
+            Some(unsafe { core::mem::transmute::<usize, unsafe extern "win64" fn($($a),*) $(-> $r)?>(f) })
         }
     }};
 }
@@ -595,7 +595,7 @@ pub struct LoadLibraryError {
     pub host_last_error: Option<u32>,
 }
 
-fn host_load_library_ex_w() -> Option<unsafe extern "system" fn(*const u16, usize, u32) -> usize> {
+fn host_load_library_ex_w() -> Option<unsafe extern "win64" fn(*const u16, usize, u32) -> usize> {
     use core::sync::atomic::{AtomicUsize, Ordering};
     static CACHE: AtomicUsize = AtomicUsize::new(0);
     let mut f = CACHE.load(Ordering::Relaxed);
@@ -612,7 +612,7 @@ fn host_load_library_ex_w() -> Option<unsafe extern "system" fn(*const u16, usiz
         None
     } else {
         // SAFETY: resolved `LoadLibraryExW` export from `kernelbase.dll` or `kernel32.dll`.
-        Some(unsafe { core::mem::transmute::<usize, unsafe extern "system" fn(*const u16, usize, u32) -> usize>(f) })
+        Some(unsafe { core::mem::transmute::<usize, unsafe extern "win64" fn(*const u16, usize, u32) -> usize>(f) })
     }
 }
 
@@ -633,7 +633,7 @@ fn host_get_last_error() -> Option<u32> {
         None
     } else {
         // SAFETY: resolved `GetLastError` export from `kernelbase.dll` or `kernel32.dll`.
-        let get_err = unsafe { core::mem::transmute::<usize, unsafe extern "system" fn() -> u32>(f) };
+        let get_err = unsafe { core::mem::transmute::<usize, unsafe extern "win64" fn() -> u32>(f) };
         Some(unsafe { get_err() })
     }
 }

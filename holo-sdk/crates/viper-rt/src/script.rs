@@ -414,7 +414,7 @@ mod tests {
 /// # Safety
 /// Inside the hook, in a verified game.
 pub unsafe fn current() -> Option<u32> {
-    let f: extern "C" fn(*mut u32) -> u32 = core::mem::transmute(game_addr(g::CURRENT_SCRIPT_READ.rva));
+    let f: extern "win64" fn(*mut u32) -> u32 = core::mem::transmute(game_addr(g::CURRENT_SCRIPT_READ.rva));
     let mut id = 0u32;
     f(&mut id);
     (id != 0).then_some(id)
@@ -433,12 +433,12 @@ pub unsafe fn current() -> Option<u32> {
 pub unsafe fn run_as<R>(t: &Thread, f: impl FnOnce() -> R) -> Option<R> {
     use viper_layout::game::script_context as sc;
     let lock = game_addr(g::SCRIPT_LOCK);
-    let enter: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_ENTER.rva));
-    let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_LEAVE.rva));
-    let push: extern "C" fn(usize, usize, *mut u8, bool, u32) = core::mem::transmute(game_addr(g::PUSH_SCRIPT_CONTEXT.rva));
-    let pop: extern "C" fn(*mut u8) = core::mem::transmute(game_addr(g::POP_SCRIPT_CONTEXT.rva));
-    let channel_enter: extern "C" fn(*mut u32, u32) -> *mut u32 = core::mem::transmute(game_addr(g::JOB_CHANNEL_ENTER.rva));
-    let channel_leave: extern "C" fn(*mut u32) = core::mem::transmute(game_addr(g::JOB_CHANNEL_LEAVE.rva));
+    let enter: extern "win64" fn(usize) = core::mem::transmute(game_addr(g::LOCK_ENTER.rva));
+    let leave: extern "win64" fn(usize) = core::mem::transmute(game_addr(g::LOCK_LEAVE.rva));
+    let push: extern "win64" fn(usize, usize, *mut u8, bool, u32) = core::mem::transmute(game_addr(g::PUSH_SCRIPT_CONTEXT.rva));
+    let pop: extern "win64" fn(*mut u8) = core::mem::transmute(game_addr(g::POP_SCRIPT_CONTEXT.rva));
+    let channel_enter: extern "win64" fn(*mut u32, u32) -> *mut u32 = core::mem::transmute(game_addr(g::JOB_CHANNEL_ENTER.rva));
+    let channel_leave: extern "win64" fn(*mut u32) = core::mem::transmute(game_addr(g::JOB_CHANNEL_LEAVE.rva));
     // As the game does: the script job channel first (script code needs its object), then the
     // commands' lock, then the context.
     let mut guard = [0u32; 4];

@@ -89,7 +89,7 @@ pub fn show_titled(title: &str, body: &str, secs: f32) -> bool {
         wr::<usize>(r + 16, game_addr(g::UI_MSG_REQ_VT_B));
         let sub = rd::<usize>(r + ui_msg::SUB);
         if plausible(sub) {
-            let del: extern "C" fn(usize, u8) = core::mem::transmute(rd::<usize>(rd::<usize>(sub)));
+            let del: extern "win64" fn(usize, u8) = core::mem::transmute(rd::<usize>(rd::<usize>(sub)));
             del(sub, 1);
         }
         wr::<usize>(r, game_addr(g::UI_MSG_REQ_VT_BASE));
@@ -346,7 +346,7 @@ fn take_provider(mgr: usize, type_hash: u32, provider: usize) -> Option<u32> {
         // SAFETY: our provider, with the game's vtable.
         unsafe {
             let vt = rd::<usize>(slot);
-            let del: extern "C" fn(usize, u8) = core::mem::transmute(rd::<usize>(vt + blip::VT_PROVIDER_DELETE));
+            let del: extern "win64" fn(usize, u8) = core::mem::transmute(rd::<usize>(vt + blip::VT_PROVIDER_DELETE));
             del(slot, 1);
         }
     }

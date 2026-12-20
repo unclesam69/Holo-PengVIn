@@ -352,12 +352,12 @@ fn with_containers<R>(f: impl FnOnce(&LiveMem, Vec<(u32, u32, usize)>) -> R) -> 
     let lock = game_addr(g::OUTFIT_CONTAINER_LOCK);
     // SAFETY: the game's recursive lock around this map, taken and released the way the game does.
     unsafe {
-        let enter: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_ENTER.rva));
+        let enter: extern "win64" fn(usize) = core::mem::transmute(game_addr(g::LOCK_ENTER.rva));
         enter(lock);
     }
     let r = f(&m, read_containers(&m, game_addr(g::OUTFIT_CONTAINER_MAP)));
     unsafe {
-        let leave: extern "C" fn(usize) = core::mem::transmute(game_addr(g::LOCK_LEAVE.rva));
+        let leave: extern "win64" fn(usize) = core::mem::transmute(game_addr(g::LOCK_LEAVE.rva));
         leave(lock);
     }
     r

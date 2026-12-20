@@ -61,7 +61,7 @@ pub const HEARTBEAT_STALE_MS: u64 = 5000;
 /// A mod's call entry: runs export `name` (`kind`: [`KIND_EXPORT`] or [`KIND_COMMAND`]) with the
 /// encoded `args`, writes the encoded result (or an error message) to `out` (at most `out_cap`
 /// bytes) and its length to `*out_len`. Returns one of the `CALL_*` codes.
-pub type CallFn = unsafe extern "C" fn(kind: u32, name: *const u8, name_len: usize, args: *const u8, args_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
+pub type CallFn = unsafe extern "win64" fn(kind: u32, name: *const u8, name_len: usize, args: *const u8, args_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
 
 pub const KIND_EXPORT: u8 = 1;
 /// An export the console offers as a command.
@@ -1306,7 +1306,7 @@ mod tests {
             (*b).header.next_seq = 1;
             (*b).header.ready = 1;
         }
-        unsafe extern "C" fn nothing(_: u32, _: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
+        unsafe extern "win64" fn nothing(_: u32, _: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
             0
         }
         let mut a = Bus { block: b, me: None };
@@ -1454,7 +1454,7 @@ mod tests {
             assert_eq!(chord_mask_at(t, 5000), [0; 4]);
         }
         // A new copy of a mod starts with an empty row.
-        unsafe extern "C" fn nothing(_: u32, _: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
+        unsafe extern "win64" fn nothing(_: u32, _: *const u8, _: usize, _: *const u8, _: usize, _: *mut u8, _: usize, _: *mut usize) -> i32 {
             0
         }
         let mut a = Bus { block: b, me: None };

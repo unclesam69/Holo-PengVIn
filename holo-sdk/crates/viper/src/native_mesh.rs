@@ -65,7 +65,7 @@ pub fn ped_skeleton(ped: &Ped<'_>) -> usize {
         return 0;
     }
     unsafe {
-        let f: unsafe extern "C" fn(usize) -> usize =
+        let f: unsafe extern "win64" fn(usize) -> usize =
             core::mem::transmute(game_addr(g::CPED_GET_SKELETON.rva));
         f(ptr)
     }
@@ -78,7 +78,7 @@ pub fn skeleton_bone_index(skel: usize, bone_id: u32) -> Option<i32> {
     }
     let mut out = -1i32;
     let ok = unsafe {
-        let f: unsafe extern "C" fn(usize, u32, *mut i32) -> u8 =
+        let f: unsafe extern "win64" fn(usize, u32, *mut i32) -> u8 =
             core::mem::transmute(game_addr(g::SKEL_CONVERT_BONE_ID_TO_IDX.rva));
         f(skel, bone_id, &mut out)
     };
@@ -332,7 +332,7 @@ pub fn effect_lookup_var(eff: usize, hash: u32, var_type: u8) -> Option<u8> {
         return None;
     }
     let idx = unsafe {
-        let f: unsafe extern "C" fn(usize, u32, u8) -> u8 =
+        let f: unsafe extern "win64" fn(usize, u32, u8) -> u8 =
             core::mem::transmute(game_addr(g::GRC_EFFECT_LOOKUP_VAR.rva));
         f(eff, hash, var_type)
     };
@@ -366,7 +366,7 @@ pub fn instance_get_texture_view(data: usize, slot: u16) -> usize {
         return 0;
     }
     unsafe {
-        let f: unsafe extern "C" fn(usize, u16) -> usize =
+        let f: unsafe extern "win64" fn(usize, u16) -> usize =
             core::mem::transmute(game_addr(g::GRC_INSTANCE_GET_TEXTURE_VIEW.rva));
         f(data, slot)
     }
@@ -384,7 +384,7 @@ pub fn shader_set_texture_by_slot(
         return;
     }
     unsafe {
-        let f: unsafe extern "C" fn(usize, u16, u8, usize, usize) =
+        let f: unsafe extern "win64" fn(usize, u16, u8, usize, usize) =
             core::mem::transmute(game_addr(g::GRM_SHADER_SET_TEXTURE_BY_SLOT.rva));
         f(shader, slot, var_type, view, streaming_ref);
     }
@@ -397,7 +397,7 @@ pub fn set_shader_texture_by_hash(sg: usize, var_hash: u32, tex: usize) -> bool 
         return false;
     }
     unsafe {
-        let f: unsafe extern "C" fn(usize, u32, usize) =
+        let f: unsafe extern "win64" fn(usize, u32, usize) =
             core::mem::transmute(game_addr(g::GRM_SHADER_GROUP_SET_TEXTURE_BY_HASH.rva));
         f(sg, var_hash, tex);
     }
@@ -410,7 +410,7 @@ pub fn streaming_tex_ref_addref(ref_ptr: usize) {
         return;
     }
     unsafe {
-        let f: unsafe extern "C" fn(usize, u32) =
+        let f: unsafe extern "win64" fn(usize, u32) =
             core::mem::transmute(game_addr(g::STREAMING_TEX_REF_ADDREF.rva));
         f(ref_ptr, STREAMING_REF_FLAG);
     }
@@ -422,7 +422,7 @@ pub fn streaming_tex_ref_release(ref_ptr: usize) {
         return;
     }
     unsafe {
-        let f: unsafe extern "C" fn(usize, u32) =
+        let f: unsafe extern "win64" fn(usize, u32) =
             core::mem::transmute(game_addr(g::STREAMING_TEX_REF_RELEASE.rva));
         f(ref_ptr, STREAMING_REF_FLAG);
     }
@@ -2195,7 +2195,7 @@ pub unsafe fn create_sga_buffer_from_template(
         pad: [0; 2],
     };
 
-    type CreateFn = unsafe extern "C" fn(
+    type CreateFn = unsafe extern "win64" fn(
         u32,
         u32,
         u32,
@@ -2250,7 +2250,7 @@ struct SavedCompLods {
 /// different mapping of the same memory than the address the GPU reads, so the runtime's write
 /// watch never sees those writes. Returns the bytes copied, or None without the hook.
 pub fn gpu_refresh(gpu: usize, len: usize) -> Option<u64> {
-    type F = unsafe extern "C" fn(u64, u64) -> u64;
+    type F = unsafe extern "win64" fn(u64, u64) -> u64;
     static HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     let mut f = HOOK.load(core::sync::atomic::Ordering::Relaxed);
     if f == 0 {
@@ -2340,7 +2340,7 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
         let obj=if rd::<usize>(template+nm::SGA_BUF_D3D_RES)==0 || template==gd.vb {
             // xmem_alloc_gpu_memory from this build's larp-game layout.
             // The write-combined allocation and its private view live for this session.
-            type Allocate=unsafe extern "system" fn(u64,u64,u64,u64)->usize;
+            type Allocate=unsafe extern "win64" fn(u64,u64,u64,u64)->usize;
             let allocate:Allocate=core::mem::transmute(game_addr(0x0247_4690));
             let flags=rd::<u16>(template+nm::SGA_BUF_TYPE_FMT) as u64;
             let data_ptr=allocate((flags>>3)&3,flags&3,len as u64,256);

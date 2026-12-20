@@ -52,7 +52,7 @@ pub const fn game_size() -> usize {
     viper_layout::game::SUPPORTED.size_of_image as usize
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
 mod imp {
     use super::*;
     use crate::win32::{
@@ -515,7 +515,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[cfg(not(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux")))]
 mod imp {
     use super::*;
 

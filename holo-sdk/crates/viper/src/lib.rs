@@ -214,6 +214,47 @@ pub mod __private {
 /// patcher fills, the hook entry, the allocator, the panic handler and the few C symbols a
 /// freestanding Windows image must define. Registration runs once: early in boot when the patcher
 /// wires `viper_early_init`, else on the first hook call.
+/// The Linux (PengVIn) form of [`register!`]: the same registration, without the Windows image
+/// plumbing. It emits the link block, which the PengVIn glue fills from the host, and the two
+/// entries the glue calls on the game's script thread: `__viper_dispatch_early` once at start and
+/// `__viper_dispatch` every frame. `std` supplies the allocator and panic handler.
+#[cfg(target_os = "linux")]
+#[macro_export]
+macro_rules! register {
+    ($register:expr $(,)?) => {
+        pub static mut VIPER_LINK: $crate::__private::rt::layout::Link = $crate::__private::rt::layout::Link::unlinked();
+
+        /// The link block, for the glue to fill before the first dispatch.
+        pub fn __viper_link() -> *mut $crate::__private::rt::layout::Link {
+            ::core::ptr::addr_of_mut!(VIPER_LINK)
+        }
+
+        /// Registers the mod without running actions.
+        pub fn __viper_dispatch_early() {
+            let register: fn(&mut $crate::Mod) = $register;
+            // SAFETY: our own link block; called on the game's script thread.
+            unsafe {
+                $crate::__private::dispatch_early(::core::ptr::addr_of!(VIPER_LINK), register, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            }
+        }
+
+        /// One frame of the mod (the input hook on Windows).
+        pub fn __viper_dispatch() {
+            let register: fn(&mut $crate::Mod) = $register;
+            // SAFETY: our own link block; called on the game's script thread.
+            unsafe {
+                $crate::__private::dispatch(::core::ptr::addr_of!(VIPER_LINK), register, env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            }
+        }
+
+        /// Runs one of this mod's actions by name, as if its hotkey had been pressed.
+        pub fn __viper_queue_action(name: &[u8]) -> i32 {
+            $crate::__private::queue_action(name)
+        }
+    };
+}
+
+#[cfg(not(target_os = "linux"))]
 #[macro_export]
 macro_rules! register {
     ($register:expr $(,)?) => {
@@ -227,7 +268,7 @@ macro_rules! register {
         #[used]
         pub static mut VIPER_GAME_TABLE: u64 = 0;
 
-        extern "C" fn __viper_dispatch() {
+        extern "win64" fn __viper_dispatch() {
             let register: fn(&mut $crate::Mod) = $register;
             // SAFETY: called only from the hook entry below, with our own link block and table slot.
             unsafe {
@@ -286,7 +327,7 @@ macro_rules! register {
         /// reaches early in boot, before its first UI movie, so the mod's hooks are in before the
         /// UI loads; actions still run from the input hook. See `viper::__private::dispatch_early`.
         #[unsafe(no_mangle)]
-        pub extern "C" fn viper_early_init() {
+        pub extern "win64" fn viper_early_init() {
             let register: fn(&mut $crate::Mod) = $register;
             // SAFETY: called by the patcher's early stub, with our own link block and table slot.
             unsafe {
@@ -303,7 +344,7 @@ macro_rules! register {
         /// # Safety
         /// `name` must point at `len` readable bytes.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn viper_queue_action(name: *const u8, len: usize) -> i32 {
+        pub unsafe extern "win64" fn viper_queue_action(name: *const u8, len: usize) -> i32 {
             // SAFETY: the caller's promise.
             $crate::__private::queue_action(unsafe { ::core::slice::from_raw_parts(name, len) })
         }
@@ -312,7 +353,7 @@ macro_rules! register {
         /// one: runs its `on_unload` hooks and closes its menu. See `viper::__private::unload` for
         /// the result.
         #[unsafe(no_mangle)]
-        pub extern "C" fn viper_unload() -> i32 {
+        pub extern "win64" fn viper_unload() -> i32 {
             $crate::__private::unload()
         }
 
@@ -362,27 +403,27 @@ macro_rules! register {
             use ::core::ffi::c_void;
             use $crate::__private::rt::sys;
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
+            pub unsafe extern "win64" fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
                 sys::memcpy(d, s, n)
             }
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn memmove(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
+            pub unsafe extern "win64" fn memmove(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
                 sys::memmove(d, s, n)
             }
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn memset(d: *mut c_void, c: i32, n: usize) -> *mut c_void {
+            pub unsafe extern "win64" fn memset(d: *mut c_void, c: i32, n: usize) -> *mut c_void {
                 sys::memset(d, c, n)
             }
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+            pub unsafe extern "win64" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
                 sys::memcmp(a, b, n)
             }
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+            pub unsafe extern "win64" fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
                 sys::memcmp(a, b, n)
             }
             #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn __CxxFrameHandler3(r: *mut c_void, f: *mut c_void, c: *mut c_void, d: *mut c_void) -> i32 {
+            pub unsafe extern "win64" fn __CxxFrameHandler3(r: *mut c_void, f: *mut c_void, c: *mut c_void, d: *mut c_void) -> i32 {
                 sys::cxx_frame_handler3(r, f, c, d)
             }
         };

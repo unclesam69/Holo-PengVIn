@@ -1518,7 +1518,7 @@ fn ped_skeleton_raw(ped: &Ped<'_>) -> usize {
         return 0;
     }
     unsafe {
-        let f: unsafe extern "C" fn(usize) -> usize =
+        let f: unsafe extern "win64" fn(usize) -> usize =
             core::mem::transmute(game_addr(g::CPED_GET_SKELETON.rva));
         f(ptr)
     }
@@ -1531,7 +1531,7 @@ fn convert_bone_id_to_idx(skel: usize, bone_id: u32) -> Option<usize> {
     }
     let mut out = -1i32;
     let ok = unsafe {
-        let f: unsafe extern "C" fn(usize, u32, *mut i32) -> u8 =
+        let f: unsafe extern "win64" fn(usize, u32, *mut i32) -> u8 =
             core::mem::transmute(game_addr(g::SKEL_CONVERT_BONE_ID_TO_IDX.rva));
         f(skel, bone_id, &mut out)
     };

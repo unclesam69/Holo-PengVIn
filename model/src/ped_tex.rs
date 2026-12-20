@@ -64,12 +64,12 @@ static SG_MAP_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static SG_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static SG_HITS: AtomicUsize = AtomicUsize::new(0);
 
-type Setter = unsafe extern "C" fn(usize, usize, u32, u32) -> usize;
-type SetTex = unsafe extern "C" fn(usize, usize, u64) -> usize;
-type MatSetup = unsafe extern "C" fn(usize, usize, usize, u32, u8) -> usize;
-type GetComp = unsafe extern "C" fn(usize, u8, *mut usize, *mut usize, *mut u8, *mut u8) -> usize;
+type Setter = unsafe extern "win64" fn(usize, usize, u32, u32) -> usize;
+type SetTex = unsafe extern "win64" fn(usize, usize, u64) -> usize;
+type MatSetup = unsafe extern "win64" fn(usize, usize, usize, u32, u8) -> usize;
+type GetComp = unsafe extern "win64" fn(usize, u8, *mut usize, *mut usize, *mut u8, *mut u8) -> usize;
 
-unsafe extern "C" fn get_comp_hook(
+unsafe extern "win64" fn get_comp_hook(
     entry: usize,
     lod: u8,
     out_drw: *mut usize,
@@ -104,7 +104,7 @@ unsafe extern "C" fn get_comp_hook(
     r
 }
 
-unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, flag: u8) -> usize {
+unsafe extern "win64" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, flag: u8) -> usize {
     let base = GAME_BASE.load(Relaxed);
     let orig: MatSetup = unsafe { core::mem::transmute(base + MAT_SETUP_RVA as usize) };
     if viper::debug::enabled() {
@@ -132,7 +132,7 @@ unsafe extern "C" fn mat_hook(dh: usize, drw: usize, pass: usize, comp: u32, fla
     unsafe { orig(dh, drw, pass, comp, flag) }
 }
 
-unsafe extern "C" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) -> usize {
+unsafe extern "win64" fn setter_hook(tbl: usize, sg: usize, comp: u32, flag: u32) -> usize {
     let base = viper_rt::hooks::game_base();
     GAME_BASE.store(base, Relaxed);
     let orig: Setter = unsafe { core::mem::transmute(base + SETTER_RVA as usize) };
@@ -252,7 +252,7 @@ pub fn uninstall() {
     for m in &MAP {
         m[0].store(0, Relaxed);
     }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
     {
         let Some(api) = viper_rt::win32::api() else { return };
         let base = viper_rt::hooks::game_base();

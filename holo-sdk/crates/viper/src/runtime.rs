@@ -238,7 +238,7 @@ pub(crate) fn local_exports(module: &str) -> Vec<ExportInfo> {
 }
 
 /// This mod's entry on the bus: another mod calls one of our exports (see `viper_rt::bus::CallFn`).
-unsafe extern "C" fn bus_call(kind: u32, name: *const u8, name_len: usize, args: *const u8, args_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
+unsafe extern "win64" fn bus_call(kind: u32, name: *const u8, name_len: usize, args: *const u8, args_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32 {
     *out_len = 0;
     if kind == bus::KIND_MENU as u32 {
         // Another mod's controller menu picker: open our menu on our own next tick.
