@@ -1,0 +1,7 @@
+# Mesh size test: let the native install happen, then take two shots.
+clock 13:00
+weather am_sunny
+wait 45
+shot installed
+wait 15
+shot later

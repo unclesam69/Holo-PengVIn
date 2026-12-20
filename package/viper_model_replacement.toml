@@ -43,3 +43,6 @@ photo_hold = 5
 photo_at = "-2343.39, -5522.73, 3.06, -157.5"
 native_keep_palette = false
 native_spare_low = true
+
+# Draw Holo over the finished frame when the in-game swap fails (off: the character stays as the game draws it).
+overlay_fallback = false

@@ -1097,6 +1097,66 @@ impl SoaTemplate {
     /// table (header words 0..23) stays exactly as the game wrote it; only the position
     /// quantization words 24..31 change. `None` when `built` has more vertices than the original
     /// streams have room for.
+    /// Like [`Self::relayout`], for a private buffer with more vertices than the original streams
+    /// hold (toml `native_room_scale` above 1): each channel gets a new 16-byte-aligned stream
+    /// sized for `built`'s vertex count, in the original channel order, and every GPU channel table
+    /// word (header words 0..23) that named an old channel offset is pointed at the new one.
+    /// Channels we never write keep the original per-vertex values, repeated past the original count.
+    pub fn relayout_grow(&self, built: &BuiltSoaVb, orig: &[u8]) -> Option<BuiltSoaVb> {
+        let n = built.vert_count as usize;
+        let n0 = self.orig_vert_count as usize;
+        if n0 == 0 || orig.len() < 128 {
+            return None;
+        }
+        let mut chans: Vec<usize> = (0..52usize)
+            .filter(|&ch| (self.attr_mask & (1u64 << ch)) != 0 && self.strides[ch] != 0 && self.old_offsets[ch] >= 128)
+            .collect();
+        chans.sort_by_key(|&ch| self.old_offsets[ch]);
+        let mut out: Vec<u8> = orig[..128].to_vec();
+        let mut channel_offsets = [0u32; 52];
+        for &ch in &chans {
+            let stride = self.strides[ch] as usize;
+            let at = (out.len() + 15) & !15;
+            out.resize(at, 0);
+            let len = stride * n;
+            let src = built.channel_offsets[ch] as usize;
+            if src != 0 {
+                if src + len > built.bytes.len() {
+                    return None;
+                }
+                out.extend_from_slice(&built.bytes[src..src + len]);
+            } else {
+                let old = self.old_offsets[ch] as usize;
+                if old + stride * n0 > orig.len() {
+                    return None;
+                }
+                for i in 0..n {
+                    let k = old + (i % n0) * stride;
+                    out.extend_from_slice(&orig[k..k + stride]);
+                }
+            }
+            channel_offsets[ch] = at as u32;
+        }
+        if out.len() >= (1 << 25) {
+            return None; // (offset >> 1) must fit the table word's 24 bits
+        }
+        let mut repointed = 0;
+        for slot in 0..23 {
+            let w = self.header_u32[slot];
+            if w == 0 {
+                continue;
+            }
+            if let Some(&ch) = chans.iter().find(|&&ch| self.old_offsets[ch] == (w >> 8) * 2) {
+                let new = ((channel_offsets[ch] >> 1) << 8) | (w & 255);
+                out[slot * 4..slot * 4 + 4].copy_from_slice(&new.to_le_bytes());
+                repointed += 1;
+            }
+        }
+        out[24 * 4..31 * 4].copy_from_slice(&built.bytes[24 * 4..31 * 4]);
+        crate::log!("native_mesh: grown vertex buffer {n0} -> {n} vertices, {} bytes, {repointed} channel table words repointed", out.len());
+        Some(BuiltSoaVb { bytes: out, vert_count: built.vert_count, channel_offsets })
+    }
+
     pub fn relayout(&self, built: &BuiltSoaVb, orig: &[u8]) -> Option<BuiltSoaVb> {
         let n = built.vert_count as usize;
         if n > self.orig_vert_count as usize {
@@ -2329,8 +2389,13 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
     // Keep both private resources at their full original lengths and use the
     // matching placed view shapes. Only touch records owned by these new buffers.
     let make=|template:usize,data:&[u8]|->Option<usize>{
-        let len=rd::<u32>(template+nm::SGA_BUF_ELEM_COUNT) as usize*4;
-        if len<data.len() || len>4*1024*1024 {return None;}
+        let orig_len=rd::<u32>(template+nm::SGA_BUF_ELEM_COUNT) as usize*4;
+        // Bigger than the original only when native_room_scale allows it.
+        let len=if data.len()>orig_len && room_scale()>1.0 {(data.len()+255)&!255} else {orig_len};
+        if len<data.len() || len>16*1024*1024 {
+            crate::log!("native_mesh: private buffer refused: {} bytes of data, room {orig_len} (scale {})",data.len(),room_scale());
+            return None;
+        }
         let mut bytes=alloc::vec![0u8;len];
         bytes[..data.len()].copy_from_slice(data);
         let backing=create_sga_buffer_from_template(template,&bytes,4)?;
@@ -2355,6 +2420,7 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
             wr::<usize>(copy+nm::SGA_BUF_VIEW,view);
             wr::<usize>(copy+nm::SGA_BUF_D3D_RES,0);wr::<usize>(copy+nm::SGA_BUF_CPU_PTR,data_ptr);
             wr::<usize>(copy+nm::SGA_BUF_GPU_ADDR,data_ptr);
+            if len!=orig_len {wr::<u32>(copy+nm::SGA_BUF_ELEM_COUNT,(len/4) as u32);}
             crate::log!("Holo private title buffer {len} bytes, private CPU/GPU address {data_ptr:#x}");
             copy
         } else {backing};
@@ -2394,6 +2460,8 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
             }
             desc[0]=gpu as u32;
             desc[1]=(desc[1]&!0xffff)|(((gpu>>32)&0xffff) as u32);
+            // A raw buffer (stride 0) counts its records in bytes: the new buffer's size.
+            if (desc[1]>>16)&0x3fff==0 && len as u32>desc[2] {desc[2]=len as u32;}
             let d4=[desc[0],desc[1],desc[2],desc[3]];
             wr::<[u32;4]>(to,d4);
             let _=gpu_refresh(to,16);
@@ -2904,6 +2972,14 @@ pub static NATIVE_SHARED_DETAIL_FLAT: core::sync::atomic::AtomicU32 = core::sync
 /// Lower parts 12/13 (toml `native_lower_mirror`): 0 off, 1 log which channel each shader input
 /// slot reads (torso vs part), 2 also point every slot at the channel the torso reads there.
 pub static NATIVE_LOWER_MIRROR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// toml `native_room_scale` (f32 bits; default 1.0): how much more room than the host part's own
+/// buffers the private geometry may take. Above 1, the private (player-owned) buffers are made
+/// bigger than the original's, and a model other than the stock Holo layout may use them.
+pub static NATIVE_ROOM_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x3f80_0000);
+pub fn room_scale() -> f32 {
+    let v = f32::from_bits(NATIVE_ROOM_SCALE.load(core::sync::atomic::Ordering::Relaxed));
+    if v.is_finite() { v.clamp(1.0, 8.0) } else { 1.0 }
+}
 /// Keep the lower parts' drawables on the torso's shader group (toml `native_sticky_link`). Off,
 /// the first moment the component entries look reset puts them back on their own cloth shader
 /// for good.
@@ -4253,7 +4329,7 @@ impl NativePedMeshSwap {
 
         // Match the same original helper IDs used by the animated leg parts. A spare
         // palette change cannot make an unrelated helper follow a leg on this runtime.
-        let motion_pair=if asset.indices.len()==15745*3 && NATIVE_SPARE_SLOTS.load(core::sync::atomic::Ordering::Relaxed)==34 && [1,5,7,8,12,13].iter().all(|i|cands.iter().any(|c|c.idx==*i)) {
+        let motion_pair=if (asset.indices.len()==15745*3 || room_scale()>1.0) && NATIVE_SPARE_SLOTS.load(core::sync::atomic::Ordering::Relaxed)==34 && [1,5,7,8,12,13].iter().all(|i|cands.iter().any(|c|c.idx==*i)) {
             let leg=cands.iter().position(|c|c.idx==7)?;
             let body=cands.iter().position(|c|c.idx==8)?;
             let mut matched=true;
@@ -4295,8 +4371,10 @@ impl NativePedMeshSwap {
                         return 0;
                     }
                     let (vb, md, _) = room[ci];
-                    let by_md = md as f32 / mpt.max(0.5);
-                    let by_vb = vb as f32 / (vpv[ci] * vpt).max(1.0);
+                    // Private buffers can be made bigger than the host's own (native_room_scale).
+                    let grow = if motion_pair.is_some() { room_scale() } else { 1.0 };
+                    let by_md = grow * md as f32 / mpt.max(0.5);
+                    let by_vb = grow * vb as f32 / (vpv[ci] * vpt).max(1.0);
                     (0.92 * scale[ci] * by_md.min(by_vb)) as usize
                 })
                 .collect()
@@ -5041,7 +5119,11 @@ impl NativePedMeshSwap {
                     return None;
                 }
                 let orig_vb = unsafe { core::slice::from_raw_parts(cand.gd.vb_gpu_addr as *const u8, vb_len) };
-                let Some(mut vb) = tpl.relayout(&vb, orig_vb) else {
+                let relaid = match tpl.relayout(&vb, orig_vb) {
+                    None if motion_pair.is_some() && room_scale() > 1.0 => tpl.relayout_grow(&vb, orig_vb),
+                    r => r,
+                };
+                let Some(mut vb) = relaid else {
                     crate::dlog!(
                         "native_mesh: multi part comp[{}] verts={} > room {}",
                         cand.idx, order.len(), tpl.orig_vert_count
@@ -5194,7 +5276,7 @@ impl NativePedMeshSwap {
             .collect();
         crate::log!("native_mesh: split over {} outfit parts: {}", built_parts.len(), split.join(", "));
 
-        if asset.indices.len()==15745*3 && (motion_pair.is_none() || built_parts.len()!=2 ||
+        if (asset.indices.len()==15745*3 || room_scale()>1.0) && (motion_pair.is_none() || built_parts.len()!=2 ||
             comp_slot!=nm::COMP_DRW_HD || NATIVE_MINIMAL.load(core::sync::atomic::Ordering::Relaxed)) {
             set_install_note(String::from("no skinned outfit part pair for private Holo geometry"));
             return None;

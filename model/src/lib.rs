@@ -59,6 +59,10 @@ mod saved;
 mod photo;
 mod soldiers;
 mod tex_decode;
+
+/// toml `overlay_fallback`: draw Holo over the finished frame when the in-game mesh swap can't be
+/// done. Off by default: without the swap, the character stays as the game draws it.
+static OVERLAY_FALLBACK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 mod pengvin;
 
@@ -2162,6 +2166,12 @@ pub fn register(m: &mut Mod) {
             // losses during loads.
             let native_pending = probed_native && s.native_swap_failed_ped.is_none();
             if !native_active && native_pending {
+                if s.using_fallback_renderer {
+                    fallback_d3d12::clear();
+                }
+            } else if !native_active && !OVERLAY_FALLBACK.load(core::sync::atomic::Ordering::Relaxed) {
+                // toml `overlay_fallback = false` (the default): no overlay when the in-game swap
+                // fails; the character is left as the game draws it.
                 if s.using_fallback_renderer {
                     fallback_d3d12::clear();
                 }
@@ -4569,6 +4579,10 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
     {
         let v = get("native_lower_mirror").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
         viper::native_mesh::NATIVE_LOWER_MIRROR.store(v.min(2), core::sync::atomic::Ordering::Relaxed);
+        let v = get("overlay_fallback").map(|v| v.trim().trim_matches('"')).map_or(false, |v| v == "true" || v == "1");
+        OVERLAY_FALLBACK.store(v, core::sync::atomic::Ordering::Relaxed);
+        let v = get("native_room_scale").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        viper::native_mesh::NATIVE_ROOM_SCALE.store(v.to_bits(), core::sync::atomic::Ordering::Relaxed);
     }
     viper::native_mesh::NATIVE_LINK_INSTANCE.store(get_bool("native_link_instance").unwrap_or(false), core::sync::atomic::Ordering::Relaxed);
     viper::native_mesh::NATIVE_STICKY_LINK.store(get_bool("native_sticky_link").unwrap_or(false), core::sync::atomic::Ordering::Relaxed);
