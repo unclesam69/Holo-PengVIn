@@ -379,7 +379,9 @@ impl HairSim {
                     c.x[i] = add(add(c.x[i], v), g);
                     // Pull back toward the styled shape: strong near the scalp, loose at the tips.
                     let t = i as f32 / (n - 1) as f32;
-                    let stiff = 70.0 * (1.0 - t) * (1.0 - t) + 9.0;
+                    // Only the scalp end holds the styled shape firmly; lower down, gravity and the
+                    // body decide (a head-relative shape points into the back when she bends).
+                    let stiff = 80.0 * (1.0 - t).powi(3) + 1.5;
                     let k = 1.0 - (-stiff * h).exp();
                     c.x[i] = lerp(c.x[i], target[i], k);
                 }
@@ -404,10 +406,18 @@ impl HairSim {
                         }
                     }
                 }
+                for i in 1..n {
+                    for &(a, b, r) in &caps {
+                        if let Some(p) = push_out(c.x[i], a, b, r + GAP) {
+                            c.xp[i] = add(c.xp[i], sub(p, c.x[i]));
+                            c.x[i] = p;
+                        }
+                    }
+                }
                 // Never let a point run far from its styled place (a teleport, a fast camera cut).
                 for i in 1..n {
                     let d = sub(c.x[i], target[i]);
-                    if len(d) > 0.35 {
+                    if len(d) > 0.5 {
                         c.x[i] = target[i];
                         c.xp[i] = target[i];
                     }

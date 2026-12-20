@@ -8,7 +8,7 @@ log=~/.local/share/PengVIn/mods/.pengvin/logs/holo-player-skin.log
 cp "$toml" "$out/toml.orig"
 for m in "$@"; do
   sed -e "s/^to = .*/to = \"glb:$m.glb\"/" -e '/^native_room_scale/d' "$out/toml.orig" > "$toml"
-  echo 'native_room_scale = 4' >> "$toml"
+  echo "native_room_scale = ${ROOM_SCALE:-4}" >> "$toml"
   [ -f "$log" ] && mv "$log" "$log.prev"
   echo "== $m start $(date +%T)"
   timeout -s TERM 420 ~/.local/share/PengVIn/current/pengvin run --scene tests/holo-size.txt > "$out/$m.run.txt" 2>&1

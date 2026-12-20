@@ -8563,7 +8563,7 @@ struct Flex {
 }
 impl Flex {
     fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>)->Option<Self>{
-        if a.positions.len()!=12945 || order.len()!=b.vert_count as usize || b.channel_offsets[0]<128{return None;}
+        if a.positions.len()<12945 || order.len()!=b.vert_count as usize || b.channel_offsets[0]<128{return None;}
         let mut points=Vec::new();let mut shape=Vec::new();
         for (k,&id) in order.iter().enumerate(){
             let i=id as usize;
