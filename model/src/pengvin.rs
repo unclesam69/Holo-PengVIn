@@ -189,6 +189,49 @@ unsafe extern "C" fn overlay_provider(_user: usize, width: u32, height: u32, out
     true
 }
 
+// --- The two game sites VIper's Windows patcher hooked ------------------------------------------------
+
+/// `Cheat_ProcessPadInput`'s entry: the game runs it each time it handles gameplay input, so VIper
+/// runs exactly when it did on Windows (not during loading screens).
+unsafe extern "C" fn on_cheat_input(_user: usize, _regs: *mut pengvin_mod::hooks::Regs) {
+    if RUNNING.load(Ordering::Relaxed) {
+        let _ = std::panic::catch_unwind(crate::__viper_dispatch);
+    }
+}
+
+/// The call that creates each streamed UI movie: the first comes early in boot, where the patcher
+/// registered mods before any UI loads.
+unsafe extern "C" fn on_movie_create(_user: usize, _regs: *mut pengvin_mod::hooks::Regs) {
+    if RUNNING.load(Ordering::Relaxed) && !EARLY_DONE.swap(true, Ordering::Relaxed) {
+        let _ = std::panic::catch_unwind(crate::__viper_dispatch_early);
+    }
+}
+
+static RUNNING: AtomicBool = AtomicBool::new(true);
+static EARLY_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Stages both hooks with PengVIn (verified bytes, collision-checked). Must run during entry.
+fn stage_hooks(host: &Host) -> Result<(), String> {
+    use layout::game as g;
+    let base = host.title_base();
+    let hooks = host.hooks();
+    let input = g::CHEAT_PROCESS_PAD_INPUT;
+    // The prologue the Windows patcher moved: push rsi; push rdi; push rbx; sub rsp, 0x30.
+    let prologue = &input.bytes[..7];
+    // SAFETY: a Win64 function entry; the callback stays valid for the process.
+    if !unsafe { hooks.stage_entry(base + input.rva as usize, prologue, Some(on_cheat_input), None, 0, None) } {
+        return Err(format!("could not hook {} at {:#x} (another mod, or PengVIn, may hold it)", input.name, input.rva));
+    }
+    let site = g::STREAMED_MOVIE_CREATE_CALL;
+    let target = base + g::GFX_CREATE_MOVIE.rva as usize;
+    // SAFETY: a direct call to `target` (checked by the host); the callback stays valid.
+    if !unsafe { hooks.stage_call(base + site.rva as usize, target, Some(on_movie_create), None, 0, None, false) } {
+        // Registration then happens at the first cheat-input call, as with an older patcher.
+        host.log(LogLevel::Warn, &format!("early registration hook at {:#x} not staged; registering at the first input call", site.rva));
+    }
+    Ok(())
+}
+
 /// The game build VIper's layouts describe, checked against the image PengVIn mapped.
 fn check_build(host: &Host) -> Result<(), String> {
     let want = &layout::game::SUPPORTED;
@@ -222,9 +265,6 @@ unsafe fn fill_link(host: &Host, link: *mut Link) {
 
 struct HoloMod {
     host: Host,
-    /// 0 waiting for the player, 1 running, 2 stopped after a refusal.
-    phase: AtomicU32,
-    logged_wait: AtomicBool,
 }
 
 impl NativeMod for HoloMod {
@@ -244,7 +284,7 @@ impl NativeMod for HoloMod {
                 data.display()
             ),
         );
-        Ok(Self { host, phase: AtomicU32::new(0), logged_wait: AtomicBool::new(false) })
+        Ok(Self { host })
     }
 
     fn register(&self, host: Host) -> Result<(), String> {
@@ -256,30 +296,15 @@ impl NativeMod for HoloMod {
         unsafe { host.gpu_ext().set_external_overlay(Some(overlay_provider), 0) };
         // SAFETY: once, before any dispatch.
         unsafe { fill_link(&host, crate::__viper_link()) };
+        stage_hooks(&host)?;
+        host.log(LogLevel::Info, "hooked the cheat-input handler; VIper runs from there, as on Windows");
         Ok(())
     }
 
-    fn tick(&self, _frame: u32, _dt: f64, player_ready: bool) {
-        match self.phase.load(Ordering::Relaxed) {
-            0 => {
-                if !player_ready {
-                    if !self.logged_wait.swap(true, Ordering::Relaxed) {
-                        self.host.log(LogLevel::Info, "waiting for the player before starting VIper");
-                    }
-                    return;
-                }
-                self.host.log(LogLevel::Info, "player ready: starting VIper");
-                self.phase.store(1, Ordering::Relaxed);
-                crate::__viper_dispatch_early();
-                crate::__viper_dispatch();
-            }
-            1 => crate::__viper_dispatch(),
-            _ => {}
-        }
-    }
+    fn tick(&self, _frame: u32, _dt: f64, _player_ready: bool) {}
 
     fn shutdown(&self) {
-        self.phase.store(2, Ordering::Relaxed);
+        RUNNING.store(false, Ordering::Relaxed);
         // SAFETY: clears the provider set in `register`.
         unsafe { self.host.gpu_ext().set_external_overlay(None, 0) };
         self.host.log(LogLevel::Info, "Holo Player Skin stopped");

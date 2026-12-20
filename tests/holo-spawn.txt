@@ -1,0 +1,13 @@
+# Holo Player Skin smoke test: stay at the save's spawn and watch the player while VIper starts.
+clock 13:00
+weather am_sunny
+wait 20
+shot t020
+wait 40
+shot t060
+wait 60
+shot t120
+wait 60
+shot t180
+wait 60
+shot t240

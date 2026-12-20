@@ -2359,11 +2359,17 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
             copy
         } else {backing};
         let rec=|buffer:usize|->Option<usize>{
-            let view=rd_chk::<usize>(buffer+nm::SGA_BUF_VIEW)?;
-            if rd_chk::<usize>(view+8)!=Some(buffer){return None;}
-            let addr=rd_chk::<usize>(view+0x18)?;
-            if rd_chk::<[u8;4]>(addr)!=Some(*b"vVIE"){return None;}
-            Some(addr)
+            let view=rd_chk::<usize>(buffer+nm::SGA_BUF_VIEW);
+            let back=view.and_then(|v|rd_chk::<usize>(v+8));
+            let addr=view.and_then(|v|rd_chk::<usize>(v+0x18));
+            let words=addr.and_then(|a|rd_chk::<[u32;8]>(a));
+            let ok=back==Some(buffer) && words.is_some_and(|w|w[0]==u32::from_le_bytes(*b"vVIE"));
+            if !ok {
+                let raw=view.and_then(|v|rd_chk::<[usize;6]>(v));
+                crate::log!("native_mesh: view record of buffer {buffer:#x} not as on Vodka: view={view:x?} back={back:x?} record={addr:x?} words={words:x?} view_words={raw:x?} gpu={:#x}",rd::<usize>(buffer+nm::SGA_BUF_GPU_ADDR));
+                return None;
+            }
+            addr
         };
         let from=rec(template)?;
         let to=rec(obj)?;
