@@ -12,7 +12,8 @@ mods="${PENGVIN_MODS:-${XDG_DATA_HOME:-$HOME/.local/share}/PengVIn/mods}"
 pkg="$mods/holo-player-skin"
 data="$mods/.pengvin/data/holo-player-skin"
 
-cargo build --release --manifest-path "$here/model/Cargo.toml"
+# Built from model/ so its .cargo/config.toml (the Linux target) applies.
+(cd "$here/model" && cargo build --release --target x86_64-unknown-linux-gnu)
 so="$here/model/target/x86_64-unknown-linux-gnu/release/libholo_player_skin.so"
 
 mkdir -p "$pkg" "$data/mods/models"
