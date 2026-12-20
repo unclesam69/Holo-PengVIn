@@ -2363,10 +2363,9 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
             let back=view.and_then(|v|rd_chk::<usize>(v+8));
             let addr=view.and_then(|v|rd_chk::<usize>(v+0x18));
             let words=addr.and_then(|a|rd_chk::<[u32;8]>(a));
-            let ok=back==Some(buffer) && words.is_some_and(|w|w[0]==u32::from_le_bytes(*b"vVIE"));
-            if !ok {
+            if back!=Some(buffer) || words.is_none() {
                 let raw=view.and_then(|v|rd_chk::<[usize;6]>(v));
-                crate::log!("native_mesh: view record of buffer {buffer:#x} not as on Vodka: view={view:x?} back={back:x?} record={addr:x?} words={words:x?} view_words={raw:x?} gpu={:#x}",rd::<usize>(buffer+nm::SGA_BUF_GPU_ADDR));
+                crate::log!("native_mesh: view record of buffer {buffer:#x} unreadable: view={view:x?} back={back:x?} record={addr:x?} words={words:x?} view_words={raw:x?} gpu={:#x}",rd::<usize>(buffer+nm::SGA_BUF_GPU_ADDR));
                 return None;
             }
             addr
@@ -2374,14 +2373,31 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
         let from=rec(template)?;
         let to=rec(obj)?;
         let gpu=rd::<usize>(obj+nm::SGA_BUF_GPU_ADDR);
+        let want=rd::<usize>(template+nm::SGA_BUF_GPU_ADDR);
         let mut desc=rd_chk::<[u32;8]>(from)?;
-        let mask=(1usize<<40)-1;
-        let before=(desc[1] as usize)|(((desc[2]&255) as usize)<<32);
-        if before!=rd::<usize>(template+nm::SGA_BUF_GPU_ADDR) || desc[2]>>30!=2 || gpu>mask || to==from || !crate::native_vehicle::is_writable(to,32) {return None;}
-        desc[1]=gpu as u32;
-        desc[2]=(desc[2]&!255)|((gpu>>32) as u32);
-        wr::<[u32;8]>(to,desc);
-        let _=gpu_refresh(to,32);
+        if to==from || !crate::native_vehicle::is_writable(to,32) {return None;}
+        if desc[0]==u32::from_le_bytes(*b"vVIE") {
+            // Vodka's view record: a tag, then base low and base high (bits 0..8) with type 2 at bits 30..32.
+            let before=(desc[1] as usize)|(((desc[2]&255) as usize)<<32);
+            if before!=want || desc[2]>>30!=2 || gpu>(1usize<<40)-1 {return None;}
+            desc[1]=gpu as u32;
+            desc[2]=(desc[2]&!255)|((gpu>>32) as u32);
+            wr::<[u32;8]>(to,desc);
+            let _=gpu_refresh(to,32);
+        } else {
+            // PengVIn keeps the hardware buffer descriptor itself (4 words): base low, then base
+            // high in bits 0..16 of word 1 beside the stride; the record count and format follow.
+            let before=(desc[0] as usize)|(((desc[1]&0xffff) as usize)<<32);
+            if before!=want || gpu>(1usize<<48)-1 {
+                crate::log!("native_mesh: buffer descriptor at {from:#x} holds {before:#x}, not the buffer's {want:#x}: {desc:x?}");
+                return None;
+            }
+            desc[0]=gpu as u32;
+            desc[1]=(desc[1]&!0xffff)|(((gpu>>32)&0xffff) as u32);
+            let d4=[desc[0],desc[1],desc[2],desc[3]];
+            wr::<[u32;4]>(to,d4);
+            let _=gpu_refresh(to,16);
+        }
         Some(obj)
     };
     let v=make(gd.vb,&built.bytes)?;
