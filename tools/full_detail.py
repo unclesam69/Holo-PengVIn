@@ -92,6 +92,101 @@ def put(off, arr, dt):
 put(pos_off, new_pos, "<f4")
 put(nrm_off, new_nrm, "<f4")
 put(uv_off, new_uv, "<f4")
+# Hair rig for the mod's hair physics (written beside OUT.glb as OUT.hair): the PMX's hair bone
+# chains (the converter put every hair bone on Head; the vertices stay on Head here, the mod bends
+# them along the simulated chains). One chain per hair bone hanging off the head (the ears stay
+# rigid): its bones' positions, extended to the farthest of its vertices. Each vertex goes to the
+# chain carrying most of its weight, when hair bones carry at least half of it.
+bones = g["bones"]
+pmx_j = np.asarray(g["J"])[np.asarray(g["ids"])]
+pmx_w = np.asarray(g["W"])[np.asarray(g["ids"])]
+HEAD_BONE = 8
+roots = [i for i, b in enumerate(bones) if b[3] == HEAD_BONE and 92 <= i <= 118]
+family = {}
+for r in roots:
+    stack = [r]
+    while stack:
+        c = stack.pop()
+        family[c] = r
+        stack += [i for i, b in enumerate(bones) if b[3] == c]
+
+
+def to_glb(p):
+    return s * (R @ g["world"](np.asarray(p, dtype=np.float64))) + t
+
+
+vchain = np.full(len(pos), -1)
+for v in range(len(pos)):
+    acc = {}
+    for jb, wb in zip(pmx_j[v], pmx_w[v]):
+        if wb > 0 and int(jb) in family:
+            acc[family[int(jb)]] = acc.get(family[int(jb)], 0.0) + wb
+    if acc and sum(acc.values()) >= 0.5:
+        vchain[v] = roots.index(max(acc, key=acc.get))
+
+def chain_points(r):
+    pts, c = [], r
+    while True:
+        pts.append(to_glb(bones[c][2]))
+        kids = [i for i, b in enumerate(bones) if b[3] == c and i in family]
+        if not kids:
+            break
+        c = kids[0]
+    return pts
+
+
+def extend(pts, vs):
+    d = (pts[-1] - pts[-2]) if len(pts) > 1 else (vs.mean(0) - pts[0])
+    d = d / max(np.linalg.norm(d), 1e-9)
+    reach = float(((vs - pts[-1]) @ d).max())
+    return pts + [pts[-1] + d * (reach + 0.01)] if reach > 0.01 else pts
+
+
+def poly_dist(v, pts):
+    best = 1e9
+    for k in range(len(pts) - 1):
+        a, b = pts[k], pts[k + 1]
+        ab = b - a
+        f = np.clip(((v - a) @ ab) / max(ab @ ab, 1e-12), 0, 1)
+        best = min(best, np.linalg.norm(v - (a + ab * f)))
+    return best
+
+
+# Hair glued to the head in the PMX (the shell down to the shoulders, the strands' upper parts)
+# joins the nearest chain below the chin; the mod keeps it rigid near the scalp.
+CHIN = 1.62
+first = [extend(chain_points(r), new_pos[vchain == ci]) if (vchain == ci).any() else chain_points(r) for ci, r in enumerate(roots)]
+is_hair = np.array([m.startswith("Hairs") or m == "Material 1" for m in vmat])
+for v in np.nonzero(is_hair & (vchain < 0) & (new_pos[:, 1] < CHIN))[0]:
+    d = [poly_dist(new_pos[v], pts) if len(pts) > 1 else 1e9 for pts in first]
+    if min(d) < 0.25:
+        vchain[v] = int(np.argmin(d))
+
+left = is_hair & (vchain < 0) & (new_pos[:, 1] < CHIN)
+print(f"unassigned hair below the chin: {left.sum()}", np.round(np.percentile(new_pos[left], [0, 50, 100], axis=0), 2).tolist() if left.any() else "")
+hair_lines = ["holo-hair 1"]
+for ci, r in enumerate(roots):
+    vs = new_pos[vchain == ci]
+    if len(vs) == 0:
+        continue
+    pts = extend(chain_points(r), vs)
+    # Resample to points about 6 cm apart along the chain.
+    seg = [np.linalg.norm(pts[k + 1] - pts[k]) for k in range(len(pts) - 1)]
+    total = sum(seg)
+    n = int(np.clip(round(total / 0.06), 2, 12)) + 1
+    out_pts = []
+    for q in np.linspace(0, total, n):
+        k, run = 0, 0.0
+        while k < len(seg) - 1 and run + seg[k] < q:
+            run += seg[k]
+            k += 1
+        f = (q - run) / max(seg[k], 1e-9)
+        out_pts.append(pts[k] + (pts[k + 1] - pts[k]) * min(f, 1.0))
+    hair_lines.append(f"chain {bones[r][1]} " + " ".join(f"{x:.5f}" for p in out_pts for x in p))
+    hair_lines.append("v " + " ".join(str(i) for i in np.nonzero(vchain == ci)[0]))
+open(dst[: -len(".glb")] + ".hair", "w").write("\n".join(hair_lines) + "\n")
+print(f"hair rig: {len(roots)} chains, {(vchain >= 0).sum()} hair vertices -> {dst[:-4]}.hair")
+
 put(jt_off, new_j, "<u2")
 put(wt_off, new_w, "<f4")
 pa = j["accessors"][at["POSITION"]]

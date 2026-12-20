@@ -1703,6 +1703,19 @@ impl FrontendState {
         };
         let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
         let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
+        // Hair rig next to the model (`<stem>.hair`, tools/full_detail.py): hair physics.
+        let hair_path = match full.rfind('.') {
+            Some(i) => alloc::format!("{}.hair", &full[..i]),
+            None => alloc::format!("{full}.hair"),
+        };
+        let hair_wide: Vec<u16> = hair_path.encode_utf16().collect();
+        let rig = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&hair_wide], ""), 4 * 1024 * 1024)
+            .and_then(|b| core::str::from_utf8(&b).ok().and_then(viper::hair_sim::HairRig::parse));
+        match &rig {
+            Some(r) => viper::log!("hair physics: rig '{hair_path}' with {} chains", r.chains.len()),
+            None => viper::dlog!("hair physics: no rig at '{hair_path}'"),
+        }
+        *viper::hair_sim::HAIR_RIG.lock() = rig;
         let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
             if b.len() < 8 {
                 return None;
@@ -4581,6 +4594,8 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         viper::native_mesh::NATIVE_LOWER_MIRROR.store(v.min(2), core::sync::atomic::Ordering::Relaxed);
         let v = get("overlay_fallback").map(|v| v.trim().trim_matches('"')).map_or(false, |v| v == "true" || v == "1");
         OVERLAY_FALLBACK.store(v, core::sync::atomic::Ordering::Relaxed);
+        let v = get("hair_physics").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
+        viper::hair_sim::HAIR_PHYSICS.store(v, core::sync::atomic::Ordering::Relaxed);
         let v = get("native_room_scale").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
         viper::native_mesh::NATIVE_ROOM_SCALE.store(v.to_bits(), core::sync::atomic::Ordering::Relaxed);
     }

@@ -67,6 +67,7 @@ pub mod items;
 pub mod language;
 pub mod menu;
 pub mod native_mesh;
+pub mod hair_sim;
 pub mod native_vehicle;
 pub mod outfit_drawables;
 pub mod ped_state;
