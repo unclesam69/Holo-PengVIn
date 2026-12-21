@@ -11,7 +11,7 @@ machine on 2026-12-20; addresses and offsets are for the Xbox build of GTA VI 1.
 - Port **the Holo mod**, not the separate "vicepeds" work.
 - **Never modify Windows-side files.** The Windows drives are mounted read-only; treat them as
   reference only.
-- Only the four HoloFlow runtime files in `assets/models/` are included. Keep the raw PMX,
+- Only the four HoloFlow runtime files in `model/defaults/models/` are included. Keep the raw PMX,
   alternate models, saves, logs and backups out of Git.
 - **Back up before overwriting** anything (models, settings).
 - **Publish nothing** (no pushes, no releases) unless the user asks.

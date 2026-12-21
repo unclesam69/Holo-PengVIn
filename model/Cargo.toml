@@ -31,7 +31,7 @@ debug = false
 strip = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pengvin-mod = { path = "../../PengVIn/crates/pengvin-mod" }
+pengvin-mod = { path = "../third_party/pengvin-mod" }
 
 [features]
 # Set by the private bundle when it links this mod in (skips the standalone registration).

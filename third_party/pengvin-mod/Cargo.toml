@@ -1,0 +1,15 @@
+# A copy of PengVIn's `crates/pengvin-mod` (the native mod interface, ABI 1.4), taken from PengVIn
+# commit bd66bedcb0c35edd55cee7e90a3a0a9e207dce47 so this mod builds anywhere, including from
+# PengVIn's Mod Browser. Only this file differs: the workspace values are written out.
+[package]
+name = "pengvin-mod"
+description = "Native mod ABI for PengVIn"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"

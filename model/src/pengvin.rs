@@ -263,6 +263,81 @@ unsafe fn fill_link(host: &Host, link: *mut Link) {
     }
 }
 
+/// FNV-1a over a file's bytes (to tell whether a seeded file was changed by the user).
+fn file_hash(path: &std::path::Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
+/// Copies the settings and model the package ships (`defaults/` beside the library, laid out as
+/// the data folder's `mods/`) into the data folder: a missing file is copied; a file the package
+/// ships a new version of is replaced only if the user left the earlier copy unchanged (recorded
+/// in `mods/.seeded`). Settings are only ever copied when missing.
+fn seed_defaults(host: &Host, mod_dir: &std::path::Path, data: &std::path::Path) {
+    use std::fmt::Write as _;
+    use std::{vec, vec::Vec};
+    let src = mod_dir.join("defaults");
+    let dst = data.join("mods");
+    if !src.is_dir() {
+        return;
+    }
+    let record_path = dst.join(".seeded");
+    let record = std::fs::read_to_string(&record_path).unwrap_or_default();
+    let seeded = |rel: &str| -> Option<u64> {
+        record.lines().find_map(|l| {
+            let (h, p) = l.split_once(' ')?;
+            (p == rel).then(|| u64::from_str_radix(h, 16).ok()).flatten()
+        })
+    };
+    let mut files = Vec::new();
+    let mut stack = vec![std::path::PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(src.join(&rel)) else { continue };
+        for e in entries.flatten() {
+            let r = rel.join(e.file_name());
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(r),
+                Ok(t) if t.is_file() => files.push(r),
+                _ => {}
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut copied = 0;
+    for rel in files {
+        let key = rel.to_string_lossy().replace('\\', "/");
+        let (from, to) = (src.join(&rel), dst.join(&rel));
+        let Some(new_hash) = file_hash(&from) else { continue };
+        let settings = key.ends_with(".toml");
+        let copy = match file_hash(&to) {
+            None => true,
+            Some(h) if h == new_hash => false,
+            Some(h) => !settings && seeded(&key) == Some(h),
+        };
+        if copy {
+            if let Some(parent) = to.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::copy(&from, &to) {
+                Ok(_) => copied += 1,
+                Err(e) => host.log(LogLevel::Warn, &format!("could not install {key}: {e}")),
+            }
+        }
+        let now = if copy { Some(new_hash) } else { file_hash(&to).filter(|h| *h == new_hash).or(seeded(&key)) };
+        if let Some(h) = now {
+            let _ = writeln!(out, "{h:016x} {key}");
+        }
+    }
+    let _ = std::fs::write(&record_path, out);
+    if copied > 0 {
+        host.log(LogLevel::Info, &format!("installed {copied} bundled file(s) into {}", dst.display()));
+    }
+}
+
 struct HoloMod {
     host: Host,
 }
@@ -274,6 +349,7 @@ impl NativeMod for HoloMod {
         check_build(&host)?;
         let data = std::path::PathBuf::from(host.data_dir());
         let _ = std::fs::create_dir_all(data.join("mods").join("models"));
+        seed_defaults(&host, std::path::Path::new(host.mod_dir()), &data);
         viper::__private::rt::sys::set_base_dir(&data);
         host.log(
             LogLevel::Info,

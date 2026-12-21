@@ -53,7 +53,7 @@ original MMD model (Ske7ch's *Holo PantsVer (Original Size).pmx*):
   with the list of necklace vertices.
 
 Current installed model: `HoloFlow` (`.glb`, `.tex`, `.hair`, `.morph`), included in
-`assets/models/`. Rebuild command:
+`model/defaults/models/`. Rebuild command:
 
 ```bash
 python3 tools/full_detail.py CONVERTER_DIR "Holo PantsVer (Original Size).pmx" Holo.glb HoloFlow.glb --smooth-hair --fit-hair --smooth-body --head-scale 0.87 --mouth-shift -0.017,-0.0096
@@ -112,7 +112,7 @@ python3 tools/full_detail.py CONVERTER_DIR "Holo PantsVer (Original Size).pmx" H
 - **Mouth shapes.** Only "a" and "o" are used, driven by how far the jaw opens. Lucia's lip bones
   could pick the vowel (wide for "i"/"e", round for "u"/"o").
 - **Which outfit parts can host Holo.** Accepting more of Lucia's outfits would fix item 3 above.
-- **Clean up the settings files.** `package/viper_model_replacement.toml` carries many
+- **Clean up the settings files.** `model/defaults/viper_model_replacement.toml` carries many
   experimental `native_*` keys from the Vodka days; most could be dropped or documented.
 - **Debug logging.** The mouth comparison and face logs run every session; fold them under
   `debug` once tuning is done.

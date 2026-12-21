@@ -17,12 +17,11 @@ so="$here/model/target/x86_64-unknown-linux-gnu/release/libholo_player_skin.so"
 
 mkdir -p "$pkg" "$data/mods/models"
 install -m 0755 "$so" "$pkg/libholo_player_skin.so"
-install -m 0644 "$here/package/mod.toml" "$pkg/mod.toml"
-[ -f "$here/package/README.md" ] && install -m 0644 "$here/package/README.md" "$pkg/README.md"
+install -m 0644 "$here/model/mod.toml" "$pkg/mod.toml"
 
 # Settings: installed once, then left alone so in-game changes stick.
 if [ ! -f "$data/mods/viper_model_replacement.toml" ]; then
-  install -m 0644 "$here/package/viper_model_replacement.toml" "$data/mods/viper_model_replacement.toml"
+  install -m 0644 "$here/model/defaults/viper_model_replacement.toml" "$data/mods/viper_model_replacement.toml"
 fi
 
 install_model() {
@@ -35,7 +34,7 @@ install_model() {
 }
 
 for ext in glb tex hair morph; do
-  install_model "$here/assets/models/HoloFlow.$ext"
+  install_model "$here/model/defaults/models/HoloFlow.$ext"
 done
 if [ $# -ge 1 ]; then
   for f in Holo.glb Holo.tex; do

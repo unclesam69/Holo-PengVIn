@@ -4,7 +4,16 @@ Native Linux port of [Holo Player Skin](https://github.com/unclesam69/Holo-Playe
 
 ## Install
 
-With PengVIn configured for the Xbox 1.0.2.1 build and Rust installed on Linux x86-64, run `./install.sh` from the repository root. Enable Holo Player Skin in the PengVIn launcher. The installer builds from source and copies the four model files from `assets/models/`. It preserves existing settings.
+**From PengVIn's Mod Browser:** add `https://github.com/unclesam69/Holo-PengVIn` as a source, then
+install **Holo Player Skin** and switch it on in the Mods tab. PengVIn builds it from source (Rust
+needed), and the first start installs the bundled HoloFlow model and default settings into the
+mod's data folder. If you installed it before with `./install.sh`, remove
+`~/.local/share/PengVIn/mods/holo-player-skin` first: the browser won't overwrite a hand-installed
+mod.
+
+**From a checkout:** with PengVIn configured for the Xbox 1.0.2.1 build and Rust installed on Linux
+x86-64, run `./install.sh` from the repository root, then enable Holo Player Skin in the PengVIn
+launcher. It copies the model files from `model/defaults/models/` and keeps existing settings.
 
 For an older installation, set `to = "glb:HoloFlow.glb"` under `[mod]` in `~/.local/share/PengVIn/mods/.pengvin/data/holo-player-skin/mods/viper_model_replacement.toml`. Use `native_room_scale = 8`, `hair_sway = true`, `hair_physics = false` and `native_helper_weights = false`.
 
