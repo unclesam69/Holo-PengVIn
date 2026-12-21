@@ -1,0 +1,13 @@
+# Horse cart test: on a road the user drove the cart on; the mod brings the cart out by itself
+# (cart_autospawn), then shots.
+# Wait until the save has finished placing the player on the deck.
+wait 22
+go road -2302.4 -5552.7 2.5 -
+clock 13:00
+weather am_sunny
+wait 21
+shot cart1
+wait 10
+shot cart2
+wait 10
+shot cart3

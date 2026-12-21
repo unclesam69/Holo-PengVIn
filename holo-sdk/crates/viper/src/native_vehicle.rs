@@ -801,6 +801,12 @@ pub struct VehicleMeshOptions {
     /// UVs index a 256x2 palette of the vertex colours ([`VehicleMeshSwap::palette`]) for a
     /// texture the caller binds as `DiffuseTex`.
     pub palette_uvs: bool,
+    /// Animate wheel groups in private cart meshes.
+    pub cart_wheels: bool,
+    /// Non-zero: instead of writing into the host's own buffers (limited to their size), copy
+    /// the drawable's LOD0 with new buffers as big as the mesh needs (Holo's private mesh) and
+    /// point the drawable's LOD slots at the copy. Only model 0's geometry 0 is kept.
+    pub private_at: usize,
 }
 
 impl Default for VehicleMeshOptions {
@@ -817,6 +823,8 @@ impl Default for VehicleMeshOptions {
             flip_winding: false,
             vertex_colors: true,
             palette_uvs: true,
+            cart_wheels: false,
+            private_at: 0,
         }
     }
 }
@@ -870,9 +878,195 @@ impl HostBackup {
     }
 }
 
+struct WheelVertex {
+    index: usize,
+    position: [f32; 3],
+    normal: [f32; 3],
+}
+
+struct Wheel {
+    vertices: Vec<WheelVertex>,
+    center: [f32; 2],
+    radius: f32,
+}
+
+struct WheelStream {
+    cpu: usize,
+    gpu: usize,
+    len: usize,
+    position: usize,
+    normal: usize,
+    format: u8,
+    origin: [f32; 3],
+    scale: [f32; 3],
+    wheels: Vec<Wheel>,
+    last: Option<CartPose>,
+}
+
+impl WheelStream {
+    fn new(
+        vb: usize,
+        built: &crate::native_mesh::BuiltSoaVb,
+        d: &VehGeom,
+        prep: &Prepared,
+        remap: &[u32],
+    ) -> Option<Self> {
+        let cpu = ptr(vb + nm::SGA_BUF_CPU_PTR)?;
+        let gpu = ptr(vb + nm::SGA_BUF_GPU_ADDR)?;
+        let len = built.bytes.len();
+        let position = built.channel_offsets[0] as usize;
+        let normal = built.channel_offsets[4] as usize;
+        let n = built.vert_count as usize;
+        if d.strides[0] != 8 || position < 128 || position + 8 * n > len || !writable(cpu, len) {
+            return None;
+        }
+        let format = if normal >= 128 && d.strides[4] == 4 && normal + 4 * n <= len {
+            d.formats[4]
+        } else {
+            0
+        };
+        let mut wheels = Vec::new();
+        // CartAtlasV2 uses six opaque vertex groups. Compute each axle in packed
+        // vertex space (up, forward, right), after the vehicle offset and reindexing.
+        for tag in 250..=255 {
+            let mut vertices = Vec::new();
+            let mut lo = [f32::MAX; 2];
+            let mut hi = [f32::MIN; 2];
+            for (src, &dst) in remap.iter().enumerate() {
+                if dst as usize >= n || prep.colors[src][3] != tag {
+                    continue;
+                }
+                let p = prep.vs[src];
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                vertices.push(WheelVertex {
+                    index: dst as usize,
+                    position: p,
+                    normal: prep.normals[src],
+                });
+            }
+            if tag == 250 || tag == 255 {
+                wheels.push(Wheel {
+                    vertices,
+                    center: [0.0; 2],
+                    radius: 1.0,
+                });
+                continue;
+            }
+            let radius = (hi[0] - lo[0]) * 0.5;
+            if !(0.05..5.0).contains(&radius) {
+                return None;
+            }
+            let center = [0, 1].map(|k| (hi[k] + lo[k]) * 0.5);
+            crate::dlog!(
+                "cart wheel group {tag}: {} vertices, radius {radius:.3}, center {center:?}",
+                vertices.len()
+            );
+            wheels.push(Wheel {
+                vertices,
+                center,
+                radius,
+            });
+        }
+        let word = |k: usize| f32::from_le_bytes(built.bytes[k * 4..k * 4 + 4].try_into().unwrap());
+        Some(Self {
+            cpu,
+            gpu,
+            len,
+            position,
+            normal,
+            format,
+            origin: [word(24), word(25), word(26)],
+            scale: [word(28), word(29), word(30)],
+            wheels,
+            last: None,
+        })
+    }
+
+    fn pose(&mut self, pose: CartPose) {
+        if self.last == Some(pose) || !writable(self.cpu, self.len) {
+            return;
+        }
+        for (group, wheel) in self.wheels.iter().enumerate() {
+            // 250 = yoke and shafts, 251/252 = front wheels, 253/254 = rear wheels,
+            // 255 = sprung body and bench. Spin first in axle space, then yaw the assembly.
+            let yaw = if group <= 2 { pose.yoke } else { pose.body };
+            let fwd = viper_rt::math::forward(yaw);
+            let (sy, cy) = (-fwd.x, fwd.y);
+            let rolling = (1..=4).contains(&group);
+            let phase = if rolling {
+                (pose.travel[group - 1] / wheel.radius as f64 % core::f64::consts::TAU) as f32
+            } else {
+                0.0
+            };
+            let spin = viper_rt::math::forward(phase);
+            let (s, c) = (-spin.x, spin.y);
+            let [z, y] = wheel.center;
+            for v in &wheel.vertices {
+                let [up, forward, right] = v.position;
+                let h = z + c * (up - z) - s * (forward - y);
+                let dy = y + s * (up - z) + c * (forward - y) - pose.pivot[1];
+                let dx = right - pose.pivot[0];
+                let quant =
+                    |k: usize, p: f32, max: f32| ((p - self.origin[k]) / self.scale[k] + 0.5).clamp(0., max) as u32;
+                let a = quant(0, h, 16777215.);
+                let b = quant(1, pose.pivot[1] + sy * dx + cy * dy, 16777215.);
+                let x = quant(2, pose.pivot[0] + cy * dx - sy * dy, 65535.);
+                let at = self.cpu + self.position + v.index * 8;
+                // SAFETY: indices were remapped into the checked, private position channel.
+                unsafe {
+                    wru(at, (a << 8) | (b & 255));
+                    wru(at + 4, (b >> 8) | (x << 16));
+                }
+                let [nx, ny, nz] = v.normal;
+                let nf = c * ny + s * nz;
+                let nn = [cy * nx - sy * nf, sy * nx + cy * nf, c * nz - s * ny];
+                let packed = match self.format {
+                    24 => crate::native_mesh::pack_norm_10_10_10_2(nn),
+                    41 => crate::native_mesh::pack_normal_frame(nn, None, 1.0),
+                    _ => continue,
+                };
+                // SAFETY: only validated four-byte normal channels reach this branch.
+                unsafe { wru(self.cpu + self.normal + v.index * 4, packed) };
+            }
+        }
+        self.last = Some(pose);
+        let _ = crate::native_mesh::gpu_refresh(self.gpu, self.len);
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+pub struct CartPose {
+    pub travel: [f64; 4],
+    pub body: f32,
+    pub yoke: f32,
+    pub pivot: [f32; 2],
+}
+
+impl VehicleMeshSwap {
+    pub fn pose_cart(&mut self, pose: CartPose) {
+        if self.restored
+            || !pose.travel.iter().all(|v| v.is_finite())
+            || !pose.body.is_finite()
+            || !pose.yoke.is_finite()
+        {
+            return;
+        }
+        let Some(stream) = self.wheels.as_mut() else { return };
+        if let Some(&(slot, _, installed)) = self.more_redirects.first() {
+            if rd::<usize>(slot) == Some(installed) {
+                stream.pose(pose);
+            }
+        }
+    }
+}
+
 /// An installed in-place vehicle mesh replacement. Call [`VehicleMeshSwap::restore`] before the
 /// vehicle model can stream out (the buffers belong to the shared model).
 pub struct VehicleMeshSwap {
+    wheels: Option<WheelStream>,
     pub drawable: usize,
     hosts: Vec<HostBackup>,
     /// (MeshletData, original header) of hidden geometries.
@@ -881,6 +1075,10 @@ pub struct VehicleMeshSwap {
     lods: Vec<(usize, usize)>,
     /// Vertex-colour palette the UVs point into (256 entries, row 0.5 of a 256x2 texture).
     pub palette: Option<Vec<[u8; 4]>>,
+    /// Private copy: (address redirected, original drawable, the copy).
+    redirect: Option<(usize, usize, usize)>,
+    /// Private copy: (address, original value, value written), put back on restore.
+    more_redirects: Vec<(usize, usize, usize)>,
     pub verts: usize,
     pub tris: usize,
     restored: bool,
@@ -890,6 +1088,24 @@ impl VehicleMeshSwap {
     /// The drawable this swap patched.
     pub fn drawable(&self) -> usize {
         self.drawable
+    }
+
+    /// The LOD0 `(model, geometry)` slots this swap wrote into (for giving them a shader that
+    /// samples the palette texture).
+    pub fn host_slots(&self) -> Vec<(usize, usize)> {
+        if let Some((_, _, gi)) = self.redirect {
+            return alloc::vec![(0, gi)];
+        }
+        let Some(lod0) = ptr(self.drawable + nm::DRAWABLE_LODS) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (mi, m) in lod_models(lod0).into_iter().enumerate() {
+            for (gi, g) in model_geoms(m).into_iter().enumerate() {
+                if self.hosts.iter().any(|h| h.geom == g) {
+                    out.push((mi, gi));
+                }
+            }
+        }
+        out
     }
 
     /// Why the swap isn't live (first failing check per host), for logs.
@@ -923,6 +1139,16 @@ impl VehicleMeshSwap {
             return;
         }
         self.restored = true;
+        if self.redirect.is_some() {
+            // Only where it still holds what we wrote (the drawable may have streamed out).
+            for &(a, old, new) in &self.more_redirects {
+                if rd::<usize>(a) == Some(new) {
+                    // SAFETY: read back just above.
+                    unsafe { wru::<usize>(a, old) };
+                }
+            }
+            return;
+        }
         let mut skipped = 0;
         for h in &self.hosts {
             if !h.resident() {
@@ -1123,6 +1349,92 @@ fn fit_prefix(
     best
 }
 
+/// [`install_vehicle_mesh`] with `opts.private_at`: the whole mesh in one geometry of a private
+/// copy of `drw`'s LOD0 with buffers of its own size, and `drw`'s LOD slots pointed at it.
+fn install_private(
+    drw: usize,
+    all: &[(usize, usize, usize, VehGeom)],
+    primary: usize,
+    prep: &Prepared,
+    remap: &mut Vec<u32>,
+    opts: &VehicleMeshOptions,
+    palette: Option<Vec<[u8; 4]>>,
+) -> Option<VehicleMeshSwap> {
+    let (mi, gi, model, d) = (all[primary].0, all[primary].1, all[primary].2, &all[primary].3);
+    if mi != 0 {
+        crate::log!("native_vehicle: private copy needs a LOD0 model 0 geometry as host, not m{mi} g{gi}");
+        return None;
+    }
+    // SAFETY: `usable` checked the structures; `from_live` reads the decl, layout and header.
+    let tpl = unsafe { SoaTemplate::from_live(d.vdecl, d.vb) }?;
+    let fills = host_fills(d, opts.vertex_colors);
+    let b = build_chunk(prep, &prep.tris, d, &tpl, &fills, remap)?;
+    let mut built = crate::native_mesh::BuiltSoaVb {
+        bytes: b.vb,
+        vert_count: b.verts,
+        channel_offsets: b.channel_offsets,
+    };
+    if opts.cart_wheels && d.strides[0] == 8 {
+        // Leave room for the shafts to swing past the rest-pose bounding box.
+        // Re-encode the initial positions too, so every LOD is valid before its first tick.
+        let start = built.channel_offsets[0] as usize;
+        if start < 128 || start + 8 * b.verts as usize > built.bytes.len() {
+            return None;
+        }
+        let origin = [opts.offset[2] - 2., opts.offset[1] - 5., opts.offset[0] - 5.];
+        let scale = [4.0f32 / 16777215., 10. / 16777215., 10. / 65535.];
+        for k in 0..3 {
+            built.bytes[96 + k * 4..100 + k * 4].copy_from_slice(&origin[k].to_le_bytes());
+            built.bytes[112 + k * 4..116 + k * 4].copy_from_slice(&scale[k].to_le_bytes());
+        }
+        for (src, &dst) in remap.iter().enumerate() {
+            if dst >= b.verts {
+                continue;
+            }
+            let q = |k: usize| ((prep.vs[src][k] - origin[k]) / scale[k] + 0.5) as u32;
+            let at = start + dst as usize * 8;
+            built.bytes[at..at + 4].copy_from_slice(&((q(0) << 8) | (q(1) & 255)).to_le_bytes());
+            built.bytes[at + 4..at + 8].copy_from_slice(&((q(1) >> 8) | (q(2) << 16)).to_le_bytes());
+        }
+    }
+    let md: Vec<u8> = b.md.iter().flat_map(|w| w.to_le_bytes()).collect();
+    crate::log!(
+        "native_vehicle: private copy of {drw:#x}: {} triangles, {} vertices, vb {}B (host {}B), meshlets {}B (host {}B)",
+        prep.tris.len(), b.verts, built.bytes.len(), d.vb_bytes, md.len(), d.md_bytes
+    );
+    // SAFETY: the host's structures were checked by `usable`; `private_mesh` copies before writing.
+    let (copy, _model, _vb) = unsafe { crate::native_mesh::private_mesh(drw, model, gi, true, d.vb, d.md_buf, d.vcl, &built, &md, b.md_header) }?;
+    // The game reaches the body's drawable along many paths, so keep the drawable and point its
+    // LOD slots at the copy's LOD0 (every distance shows the new mesh; the copy shares the
+    // original's shader group and skeleton).
+    let lod0 = ptr(copy + nm::DRAWABLE_LODS)?;
+    let mut redirects: Vec<(usize, usize, usize)> = Vec::new();
+    for k in 0..DRAWABLE_LOD_COUNT {
+        let a = drw + nm::DRAWABLE_LODS + k * 8;
+        let old = rd::<usize>(a).unwrap_or(0);
+        if (k == 0 || (opts.collapse_lods && old != 0)) && is_writable(a, 8) {
+            // SAFETY: inside the drawable `usable` checked; checked writable just above.
+            unsafe { wru::<usize>(a, lod0) };
+            redirects.push((a, old, lod0));
+        }
+    }
+    crate::log!("native_vehicle: drawable {drw:#x}: {} LOD slot(s) now show the private mesh", redirects.len());
+    let wheels = if opts.cart_wheels { WheelStream::new(_vb, &built, d, prep, remap) } else { None };
+    Some(VehicleMeshSwap {
+        wheels,
+        drawable: drw,
+        hosts: Vec::new(),
+        hidden: Vec::new(),
+        lods: Vec::new(),
+        palette,
+        redirect: Some((0, 0, gi)),
+        more_redirects: redirects,
+        verts: b.verts as usize,
+        tris: prep.tris.len(),
+        restored: false,
+    })
+}
+
 /// Writes `asset` into a vehicle drawable's LOD0 geometry in place, every vertex bound to the
 /// host's own matrix (the host's meshlet selector bits are kept, and the channels the encoder
 /// doesn't produce, including any per-vertex matrix index, repeat the host's most common value).
@@ -1246,8 +1558,12 @@ pub fn install_vehicle_mesh(drw: usize, asset: &GlbAsset, opts: &VehicleMeshOpti
     let tris: Vec<[u32; 3]> = idx.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
     let prep = Prepared { vs, normals, uvs, colors, tris };
 
-    // Distribute the triangles over the hosts, largest prefix that fits each.
     let mut remap = Vec::new();
+    if opts.private_at != 0 {
+        return install_private(drw, &all, primary, &prep, &mut remap, opts, palette.map(|(p, _)| p));
+    }
+
+    // Distribute the triangles over the hosts, largest prefix that fits each.
     let mut plan: Vec<(usize, Built)> = Vec::new();
     let mut done = 0usize;
     for &hi_ in &host_ids {
@@ -1285,11 +1601,14 @@ pub fn install_vehicle_mesh(drw: usize, asset: &GlbAsset, opts: &VehicleMeshOpti
 
     // Write: back up, then overwrite each host in place.
     let mut swap = VehicleMeshSwap {
+        wheels: None,
         drawable: drw,
         hosts: Vec::new(),
         hidden: Vec::new(),
         lods: Vec::new(),
         palette: palette.map(|(p, _)| p),
+        redirect: None,
+        more_redirects: Vec::new(),
         verts: 0,
         tris: prep.tris.len(),
         restored: false,
@@ -1652,9 +1971,14 @@ pub fn geometry_has_diffuse(drw: usize, mi: usize, gi: usize) -> bool {
 /// group/child pointer table (`+0x20`, count u16 `+0x34`, checked up to 256), every drawable
 /// pointer within the entry's first 0x100 bytes and one hop further. Cheap and bounded.
 pub fn frag_part_drawables(veh: usize) -> Vec<(String, usize, u32)> {
+    let Some(inst) = vehicle_frag_inst(veh) else { return Vec::new() };
+    let Some(ft) = ptr(inst + FRAG_INST_TYPE) else { return Vec::new() };
+    frag_type_part_drawables(ft)
+}
+
+/// [`frag_part_drawables`] for a fragType.
+pub fn frag_type_part_drawables(ft: usize) -> Vec<(String, usize, u32)> {
     let mut out: Vec<(String, usize, u32)> = Vec::new();
-    let Some(inst) = vehicle_frag_inst(veh) else { return out };
-    let Some(ft) = ptr(inst + FRAG_INST_TYPE) else { return out };
     let verts_of = |d: usize| -> u32 {
         let lod0 = ptr(d + nm::DRAWABLE_LODS).unwrap_or(0);
         lod_models(lod0).into_iter().flat_map(model_geoms).filter_map(read_geom).map(|g| g.verts).sum()
@@ -1688,6 +2012,39 @@ pub fn frag_part_drawables(veh: usize) -> Vec<(String, usize, u32)> {
         crate::dlog!("native_vehicle: frag part drawable {tag} = {d:#x} lod0_verts={v}");
     }
     crate::dlog!("native_vehicle: frag part scan done ({} drawables)", out.len());
+    out
+}
+
+/// Stock caddy wheel assembly on 1.0.2.1. The draw handler has a list of
+/// part descriptors, each linking to three independently streamed detail levels.
+/// Match the part ID, ownership, skeleton and geometry before editing shared meshes.
+pub fn caddy_wheel_drawables(veh: usize) -> Vec<usize> {
+    const PARTS: [(u64, usize, [u32; 3]); 5] = [
+        (0x5fbd_8e4d_46fc_9892, 15, [4094, 2876, 268]),
+        (0x85be_39be_5654_4852, 15, [1379, 852, 158]),
+        (0xe2f7_859b_b980_334c, 0, [3140, 1504, 194]),
+        (0xc98d_bea6_84d3_4f89, 0, [2952, 1519, 152]),
+        (0x814a_6407_abaf_ccff, 0, [2083, 1126, 118]),
+    ];
+    let mut out = Vec::new();
+    let Some(handler) = ptr(veh + 0x28) else { return out };
+    let Some(items) = ptr(handler + 0x858) else { return out };
+    let count = rd::<u32>(handler + 0x854).unwrap_or(0).min(8) as usize;
+    for i in 0..count {
+        let Some(item) = ptr(items + i * 8) else { continue };
+        let Some(id) = rd::<u64>(item) else { continue };
+        let Some(&(_, bones, counts)) = PARTS.iter().find(|p| p.0 == id) else { continue };
+        let Some(part) = ptr(item + 0x18) else { continue };
+        if ptr(item + 0xb8) != Some(handler + 0xb40) || ptr(part + 0x10) != Some(handler + 0xb40) {
+            continue;
+        }
+        for (lod, expected) in counts.into_iter().enumerate() {
+            let Some(d) = ptr(part + 0x18 + lod * 8) else { continue };
+            if looks_like_drawable(d) && drawable_bone_count(d) == bones && drawable_lod0_verts(d) == expected {
+                out.push(d);
+            }
+        }
+    }
     out
 }
 
@@ -2327,16 +2684,17 @@ pub fn frag_type_drawables(ft: usize) -> Vec<usize> {
     (0..n).map(|i| base + i * 0x110).filter(|&d| readable(d, 0x100) && looks_like_drawable(d)).collect()
 }
 
-/// Zeroes the meshlet count of every LOD0 geometry of `drw`; returns (MeshletData, header) to
+/// Zeroes the meshlet count of every geometry of `drw` (all LODs); returns (MeshletData, header) to
 /// put back with [`unhide_geometries`].
 pub fn hide_geometries(drw: usize) -> Vec<(usize, u64)> {
-    let mut out = Vec::new();
-    let lod0 = ptr(drw + nm::DRAWABLE_LODS).unwrap_or(0);
-    for m in lod_models(lod0) {
+    let mut out: Vec<(usize, u64)> = Vec::new();
+    // Every LOD (they may share models; each header is taken once).
+    let lods: Vec<usize> = (0..DRAWABLE_LOD_COUNT).filter_map(|k| ptr(drw + nm::DRAWABLE_LODS + k * 8)).collect();
+    for m in lods.into_iter().flat_map(lod_models) {
         for g in model_geoms(m) {
             let Some(md) = ptr(g + nm::GEOM_MESHLET) else { continue };
             let Some(h) = rd::<u64>(md + nm::MD_HEADER) else { continue };
-            if h & 0x7FFF == 0 {
+            if h & 0x7FFF == 0 || out.iter().any(|o| o.0 == md) {
                 continue;
             }
             out.push((md, h));
@@ -2358,6 +2716,12 @@ pub fn unhide_geometries(saved: &[(usize, u64)]) {
 }
 
 /// The vehicle's fragType (`fragInst + 0x1A8`).
+/// The address in the vehicle's `fragType` that holds its common drawable (for
+/// [`VehicleMeshOptions::private_at`]).
+pub fn frag_drawable_slot(veh: usize) -> Option<usize> {
+    Some(vehicle_frag_type(veh)? + FRAG_TYPE_DRAWABLE)
+}
+
 pub fn vehicle_frag_type(veh: usize) -> Option<usize> {
     ptr(vehicle_frag_inst(veh)? + FRAG_INST_TYPE)
 }
@@ -2365,4 +2729,132 @@ pub fn vehicle_frag_type(veh: usize) -> Option<usize> {
 /// Whether every header saved by [`hide_geometries`] still reads as hidden.
 pub fn still_hidden(saved: &[(usize, u64)]) -> bool {
     saved.iter().all(|&(md, h)| readable(md + nm::MD_HEADER, 8) && rd::<u64>(md + nm::MD_HEADER) == Some(h & !0x7FFF))
+}
+
+/// Track the bind pose and the instance transforms through animation resets.
+#[derive(Default)]
+pub struct CartSeat {
+    saved: Vec<(usize, [f32; 3], [f32; 3])>,
+    rotations: Vec<(usize, [f32; 4], [f32; 4])>,
+}
+impl CartSeat {
+    pub fn restore(&mut self) {
+        for (at, original, last) in self.rotations.drain(..) {
+            if rd::<[f32; 4]>(at) == Some(last) && writable(at, 16) {
+                // SAFETY: still our validated orientation.
+                unsafe {
+                    wru(at, original);
+                }
+            }
+        }
+        for (at, original, last) in self.saved.drain(..) {
+            if rd::<[f32; 3]>(at) == Some(last) && writable(at, 12) {
+                // SAFETY: still contains our last seat translation.
+                unsafe {
+                    wru(at, original);
+                }
+            }
+        }
+    }
+    /// Move the driver anchor. The seat is parented
+    /// directly to the chassis, so its local and object translations coincide.
+    pub fn apply(&mut self, veh: usize, target: [f32; 3], yaw: f32) -> Option<()> {
+        let sk = ptr(vehicle_frag_inst(veh)? + FRAG_INST_SKELETON)?;
+        let sd = ptr(sk + nm::SKEL_DATA_ARRAY)?;
+        let bones = ptr(sd + nm::SKEL_DATA_BONES)?;
+        let active = rd::<u32>(sk + nm::SKEL_ACTIVE_BONES)? as usize;
+        const SLOT: usize = 16;
+        let bone = bones + SLOT * nm::BONE_DATA_STRIDE;
+        if active != 142
+            || rd::<u16>(sd + nm::SKEL_DATA_NUM_BONES)? != 141
+            || rd::<u32>(bone + nm::BONE_DATA_ID_OFF)? != joaat_lower("seat_dside_f")
+            || !target.iter().all(|v| v.is_finite() && v.abs() < 5.0)
+        {
+            return None;
+        }
+        let buf = ptr(sk + nm::SKEL_BUFFER)?;
+        let local = buf + SLOT * nm::TRANSFORM_V_SIZE + 16;
+        let object = local + (active + 1) * nm::TRANSFORM_V_SIZE;
+        let half = viper_rt::math::forward(0.5 * yaw);
+        let rotation = [0., 0., -half.x, half.y];
+        for at in [bone, local - 16, object - 16] {
+            let q = rd::<[f32; 4]>(at)?;
+            if !writable(at, 16) || q == rotation {
+                continue;
+            }
+            if let Some(entry) = self.rotations.iter_mut().find(|e| e.0 == at) {
+                entry.2 = rotation;
+            } else if q[0].abs() < 0.001 && q[1].abs() < 0.001 && q[2].abs() < 0.001 && q[3] > 0.999 {
+                self.rotations.push((at, q, rotation));
+            } else {
+                continue;
+            }
+            // SAFETY: only the seat's known upright quaternion in the validated skeleton.
+            unsafe {
+                wru(at, rotation);
+            }
+        }
+        self.translate(&[bone + 16, local, object], target)?;
+        // Keep both pedal targets above the fixed step. The stock pedal
+        // parents face backwards, so their children point toward the toes.
+        let forward = viper_rt::math::forward(yaw);
+        for (slot, parent, child, side, reach, rise) in [
+            (4, 0xae5cd6ba, 0x0e83633c, -0.09, 0.019835, 0.069946),
+            (12, 0xa39f0718, 0xb951a322, 0.10, 0.016192, 0.064995),
+        ] {
+            let data = bones + slot * nm::BONE_DATA_STRIDE;
+            if rd::<u32>(data + nm::BONE_DATA_ID_OFF) != Some(parent)
+                || rd::<u32>(data + nm::BONE_DATA_STRIDE + nm::BONE_DATA_ID_OFF) != Some(child)
+            {
+                continue;
+            }
+            let pos = buf + slot * nm::TRANSFORM_V_SIZE + 16;
+            let obj = pos + (active + 1) * nm::TRANSFORM_V_SIZE;
+            let pedal = [
+                target[0] + forward.y * side + forward.x * 0.59,
+                target[1] - forward.x * side + forward.y * 0.59,
+                target[2] - 0.40,
+            ];
+            let base = [pedal[0], pedal[1] - reach, pedal[2] - rise];
+            self.translate(&[data + 16, pos, obj], base)?;
+            self.translate(&[obj + nm::TRANSFORM_V_SIZE], pedal)?;
+        }
+        // The hidden wheel still drives the hand targets. Move its parent with
+        // the driver so the arms don't reach down into the original footwell.
+        let column = bones + 21 * nm::BONE_DATA_STRIDE;
+        if rd::<u32>(column + nm::BONE_DATA_ID_OFF) == Some(0xe2225d)
+            && rd::<u32>(bones + 25 * nm::BONE_DATA_STRIDE + nm::BONE_DATA_ID_OFF) == Some(joaat_lower("steeringwheel"))
+        {
+            let grip = [
+                target[0] - 0.0032 + forward.x * 0.471,
+                target[1] + forward.y * 0.471,
+                target[2] + 0.186,
+            ];
+            let base = [grip[0], grip[1] + 0.365605, grip[2] - 0.287424];
+            let at = buf + 21 * nm::TRANSFORM_V_SIZE + 16;
+            let world = at + (active + 1) * nm::TRANSFORM_V_SIZE;
+            self.translate(&[column + 16, at, world], base)?;
+            self.translate(&[world + 4 * nm::TRANSFORM_V_SIZE], grip)?;
+        }
+        Some(())
+    }
+
+    fn translate(&mut self, slots: &[usize], target: [f32; 3]) -> Option<()> {
+        for &at in slots {
+            let prev = rd::<[f32; 3]>(at)?;
+            if prev == target || !writable(at, 12) {
+                continue;
+            }
+            if let Some(entry) = self.saved.iter_mut().find(|e| e.0 == at) {
+                entry.2 = target;
+            } else {
+                self.saved.push((at, prev, target));
+            }
+            // SAFETY: checked slot ID, skeleton layout and writable translation.
+            unsafe {
+                wru(at, target);
+            }
+        }
+        Some(())
+    }
 }

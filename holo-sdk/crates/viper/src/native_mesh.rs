@@ -2372,17 +2372,59 @@ unsafe fn player_copy(src:usize,len:usize)->Option<usize>{
     Some(dst)
 }
 unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&BuiltSoaVb,md:&[u8],hdr:u64)->Option<(usize,usize,usize)>{
+    unsafe{private_mesh(drw,model,0,false,gd.vb,gd.meshlet_buf,vcl,built,md,hdr)}
+}
+
+/// Copies `drw` down to LOD0 model 0's geometry 0 into session-owned memory and gives the copy
+/// new GPU buffers for `built` (vertices) and `md` (meshlets), as big as they need to be (up to
+/// 16 MiB, when `native_room_scale` > 1). `vb_obj` and `md_buf` are the original geometry's vertex
+/// and meshlet buffer objects (the templates). Returns (copied drawable, copied model, new vertex
+/// buffer object). The original drawable is not touched: point its owner at the copy.
+pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool,vb_obj:usize,md_buf:usize,vcl:usize,built:&BuiltSoaVb,md:&[u8],hdr:u64)->Option<(usize,usize,usize)>{
     let link=|p:usize,off:usize,len:usize|->Option<usize>{
         let child=player_copy(rd_chk::<usize>(p+off)?,len)?;
         wr::<usize>(p+off,child);Some(child)
     };
     let dst=player_copy(drw,0x100)?;
     let lod=link(dst,nm::DRAWABLE_LODS,0x20)?;
-    let models=link(lod,nm::LOD_MODELS,8)?;
+    // keep_slots: every model and geometry slot stays (some of the renderer's loops walk the
+    // arrays by their own masks, not the counts); the others are copies with nothing to draw.
+    let model_count=if keep_slots{rd_chk::<u16>(lod+nm::LOD_COUNT)?.max(1) as usize}else{1};
+    let models=link(lod,nm::LOD_MODELS,8*model_count)?;
     if rd::<usize>(models)!=model{return None;}
     let m=link(models,0,0x60)?;
-    let geoms=link(m,nm::MODEL_GEOMS,8)?;
-    let geom=link(geoms,0,0x80)?;
+    let (geom_slot,geom_count)=if keep_slots{(gi,rd_chk::<u16>(m+nm::MODEL_GEOM_COUNT)? as usize)}else{(0,1)};
+    if geom_slot>=geom_count.max(1){return None;}
+    // Without keep_slots, geometry `gi` becomes the copy's only geometry (slot 0), with its shader.
+    let (orig_geoms,orig_sidx)=(rd_chk::<usize>(m+nm::MODEL_GEOMS)?,rd_chk::<usize>(m+nm::MODEL_SHADER_IDX)?);
+    let geoms=link(m,nm::MODEL_GEOMS,8*geom_count.max(1))?;
+    if !keep_slots && gi!=0{
+        wr::<usize>(geoms,rd_chk::<usize>(orig_geoms+gi*8)?);
+        let sidx=link(m,nm::MODEL_SHADER_IDX,8)?;
+        wr::<u16>(sidx,rd_chk::<u16>(orig_sidx+gi*2)?);
+    }
+    if keep_slots{
+        let hide_geoms=|geoms:usize,count:usize,skip:usize|->Option<()>{
+            for j in 0..count{
+                if j==skip{continue;}
+                if rd_chk::<usize>(geoms+j*8)?==0{continue;}
+                let g=link(geoms,j*8,0x80)?;
+                let md=link(g,nm::GEOM_MESHLET,0x30)?;
+                wr::<u64>(md+nm::MD_HEADER,rd::<u64>(md+nm::MD_HEADER)&!0x7FFF);
+            }
+            Some(())
+        };
+        hide_geoms(geoms,geom_count,geom_slot)?;
+        for k in 1..model_count{
+            if rd_chk::<usize>(models+k*8)?==0{continue;}
+            let mk=link(models,k*8,0x60)?;
+            let c=rd_chk::<u16>(mk+nm::MODEL_GEOM_COUNT)? as usize;
+            if c==0{continue;}
+            let gk=link(mk,nm::MODEL_GEOMS,8*c)?;
+            hide_geoms(gk,c,usize::MAX)?;
+        }
+    }
+    let geom=link(geoms,geom_slot*8,0x80)?;
     let vb=link(geom,nm::GEOM_VB,0x60)?;
     if rd::<usize>(vb+nm::VB_CHANNEL_LAYOUT)!=vcl{return None;}
     let layout=link(vb,nm::VB_CHANNEL_LAYOUT,0x140)?;
@@ -2390,8 +2432,10 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
     let n=rd::<u16>(m+nm::MODEL_MATRIX_COUNT) as usize;
     if n==0||n>512{return None;}
     link(m,MODEL_BONE_PALETTE,n*4)?;
-    wr::<u16>(lod+nm::LOD_COUNT,1);
-    wr::<u16>(m+nm::MODEL_GEOM_COUNT,1);
+    if !keep_slots{
+        wr::<u16>(lod+nm::LOD_COUNT,1);
+        wr::<u16>(m+nm::MODEL_GEOM_COUNT,1);
+    }
     for ch in 0..52 {
         if built.channel_offsets[ch]!=0 {wr::<u32>(layout+nm::VCL_OFFSETS+4*ch,built.channel_offsets[ch]);}
     }
@@ -2413,7 +2457,7 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
         // The ray tracing builder reads packed index headers on the CPU.
         // A dynamic SGA buffer is GPU-owned on this runtime. Keep a private,
         // immutable title allocation for the index data so both sides see it.
-        let obj=if rd::<usize>(template+nm::SGA_BUF_D3D_RES)==0 || template==gd.vb {
+        let obj=if rd::<usize>(template+nm::SGA_BUF_D3D_RES)==0 || template==vb_obj {
             // xmem_alloc_gpu_memory from this build's larp-game layout.
             // The write-combined allocation and its private view live for this session.
             type Allocate=unsafe extern "win64" fn(u64,u64,u64,u64)->usize;
@@ -2479,8 +2523,8 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
         }
         Some(obj)
     };
-    let v=make(gd.vb,&built.bytes)?;
-    let b=make(gd.meshlet_buf,md)?;
+    let v=make(vb_obj,&built.bytes)?;
+    let b=make(md_buf,md)?;
     for obj in [v,b]{
         let gpu=rd::<usize>(obj+nm::SGA_BUF_GPU_ADDR);
         let view=rd::<usize>(obj+nm::SGA_BUF_VIEW);

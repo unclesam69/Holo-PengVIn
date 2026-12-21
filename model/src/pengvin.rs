@@ -30,6 +30,26 @@ fn log_line(text: &str) {
     }
 }
 
+/// Detours the game function at `rva` (whose entry must read `prologue`) to `detour` through
+/// PengVIn, which allocates the trampoline near the title image; the trampoline lands in `orig`.
+pub(crate) fn install_game_detour(rva: u32, prologue: &[u8], detour: usize, orig: &core::sync::atomic::AtomicUsize) -> Result<(), String> {
+    let host = host_ref().ok_or_else(|| String::from("no PengVIn host"))?;
+    let target = host.title_base() + rva as usize;
+    // SAFETY: the caller names a Win64 function entry and a detour with its signature.
+    if unsafe { host.hooks().install_detour_into(target, Some(prologue), detour, orig) } {
+        Ok(())
+    } else {
+        Err(format!("PengVIn refused the detour at {rva:#x}"))
+    }
+}
+
+/// Removes a detour [`install_game_detour`] put at `rva`.
+pub(crate) fn remove_game_detour(rva: u32) -> bool {
+    let Some(host) = host_ref() else { return false };
+    // SAFETY: our own detour; the trampoline page stays mapped for threads still inside it.
+    unsafe { host.hooks().remove_detour(host.title_base() + rva as usize) }
+}
+
 fn host_ref() -> Option<&'static Host> {
     let h = HOST.load(Ordering::Acquire);
     // SAFETY: `HOST` holds the address of the mod's `Host`, alive until `shutdown` clears it.
@@ -377,7 +397,22 @@ impl NativeMod for HoloMod {
         Ok(())
     }
 
-    fn tick(&self, _frame: u32, _dt: f64, _player_ready: bool) {}
+    fn tick(&self, _frame: u32, _dt: f64, _player_ready: bool) {
+        // Native calls VIper queued (they only run inside this callback).
+        let calls = crate::horse_cart::take_queued();
+        if calls.is_empty() {
+            return;
+        }
+        let natives = self.host.natives();
+        for c in calls {
+            // SAFETY: on the script thread (this is the mod's tick); the argument cells follow
+            // each native's signature, as written where the call was queued.
+            let ok = unsafe { natives.call_void(c.hash, &c.args) };
+            if !ok {
+                self.host.log(LogLevel::Warn, &format!("native {:#018x} refused", c.hash));
+            }
+        }
+    }
 
     fn shutdown(&self) {
         RUNNING.store(false, Ordering::Relaxed);

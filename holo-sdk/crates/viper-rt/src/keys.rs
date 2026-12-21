@@ -91,6 +91,9 @@ keys! {
     F1 = 0x70, "F1"; F2 = 0x71, "F2"; F3 = 0x72, "F3"; F4 = 0x73, "F4";
     F5 = 0x74, "F5"; F6 = 0x75, "F6"; F7 = 0x76, "F7"; F8 = 0x77, "F8";
     F9 = 0x78, "F9"; F10 = 0x79, "F10"; F11 = 0x7A, "F11"; F12 = 0x7B, "F12";
+    /// The right Alt key on its own (`VK_RMENU`; AltGr on some layouts), as a key rather than
+    /// the Alt modifier, so it can be bound where the left Alt opens something in the game.
+    RightAlt = 0xA5, "RightAlt" | "RAlt";
     Comma = 0xBC, "Comma";
     Minus = 0xBD, "Minus";
     Period = 0xBE, "Period";
@@ -264,7 +267,8 @@ impl Chord {
         ks.is_down(self.key)
             && ks.is_down(Key::Ctrl) == self.ctrl
             && ks.is_down(Key::Shift) == self.shift
-            && ks.is_down(Key::Alt) == self.alt
+            // Right Alt bound as a key also reads as the Alt modifier; don't let that veto it.
+            && (self.key == Key::RightAlt || ks.is_down(Key::Alt) == self.alt)
     }
 }
 

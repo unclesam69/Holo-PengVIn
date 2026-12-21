@@ -45,14 +45,8 @@ pub fn install() -> Result<(), alloc::string::String> {
     if TRAMP.load(Relaxed) != 0 {
         return Ok(());
     }
-    let base = viper_rt::hooks::game_base();
-    let r = unsafe {
-        viper_rt::hooks::detour_prologue(base, viper_rt::hooks::game_size(), RVA, &PROLOGUE, spy as *const core::ffi::c_void, Some(&TRAMP))
-    }?;
-    if r.is_none() {
-        return Err(alloc::string::String::from("already patched"));
-    }
-    Ok(())
+    // Through PengVIn: our own relay-page allocation can't get memory near the title image there.
+    crate::pengvin::install_game_detour(RVA, &PROLOGUE, spy as usize, &TRAMP)
 }
 
 /// Puts the original prologue back.
@@ -60,21 +54,7 @@ pub fn uninstall() {
     if TRAMP.load(Relaxed) == 0 {
         return;
     }
-    #[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
-    {
-        let Some(api) = viper_rt::win32::api() else { return };
-        let target = viper_rt::hooks::game_base() + RVA as usize;
-        unsafe {
-            let mut old = 0u32;
-            if (api.virtual_protect)(target as *const _, PROLOGUE.len(), 0x40, &mut old) != 0 {
-                core::ptr::copy_nonoverlapping(PROLOGUE.as_ptr(), target as *mut u8, PROLOGUE.len());
-                let mut unused = 0u32;
-                (api.virtual_protect)(target as *const _, PROLOGUE.len(), old, &mut unused);
-                (api.flush_instruction_cache)((api.get_current_process)(), target as *const _, PROLOGUE.len());
-            }
-        }
-    }
-    // The trampoline page stays (a thread may still be inside it).
+    crate::pengvin::remove_game_detour(RVA);
     TRAMP.store(0, Relaxed);
 }
 

@@ -47,6 +47,7 @@ mod activity;
 mod body_shape;
 mod draw_spy;
 mod hair;
+mod horse_cart;
 #[allow(dead_code)]
 mod drawable_guard;
 mod fallback_d3d12;
@@ -438,6 +439,8 @@ struct VehicleTest {
     glb: Option<String>,
     timer: f32,
     lazer_models: Vec<u64>,
+    /// FragTypes the fragment draw hook saw this tick (the horse cart reads them too).
+    pub seen_frag_types: Vec<usize>,
     swaps: Vec<viper::native_vehicle::VehicleMeshSwap>,
     installed_on: Option<usize>,
     /// The player's outfit before the first `strip_item` (for `restore_outfit`).
@@ -574,6 +577,8 @@ struct FrontendState {
     debug_cam: Option<viper::Camera>,
     /// Reproducible photo session (`photo = true`).
     photo: photo::PhotoSession,
+    /// The horse and cart (`horse_cart` key).
+    cart: horse_cart::HorseCart,
     #[allow(dead_code)]
     debug_cam_lost: u32,
     /// `true` when host `viper_scene3d_*` is unavailable and we render via built-in D3D12 fallback.
@@ -892,6 +897,7 @@ impl FrontendState {
         // skeleton is the vehicle's (they stream in near the camera and out again).
         v.prune_dead();
         let seen = draw_spy::take();
+        v.seen_frag_types = seen.iter().map(|x| x.1).collect();
         let mut hd_alt: Vec<usize> = Vec::new();
         if let (Some(asset), true) = (v.asset.as_ref(), v.base_bones > 0) {
             for (_, ft, _) in seen {
@@ -2079,6 +2085,7 @@ pub fn register(m: &mut Mod) {
         cam_npc: 0,
         debug_cam: None,
         photo: photo::PhotoSession::default(),
+        cart: horse_cart::HorseCart::default(),
         debug_cam_lost: 0,
         using_fallback_renderer: false,
         overlay_rigged: false,
@@ -2226,6 +2233,8 @@ pub fn register(m: &mut Mod) {
             }
             s.tick_facial(g, dt);
             s.tick_body(g, dt);
+            let seen = core::mem::take(&mut s.veh.seen_frag_types);
+            s.cart.tick(g, dt, &seen);
             s.tick_debug_camera(g);
             if s.debug_cam_mode == 0 {
                 s.photo.tick(g, dt);
@@ -2246,6 +2255,7 @@ pub fn register(m: &mut Mod) {
         s.debug_cam_mode = 0;
         s.tick_debug_camera(g);
         s.photo.release(g);
+        s.cart.remove(g);
         s.restore_native_swap(g);
         s.veh.restore_all();
         if let Some(cam) = s.veh.cam.take() {
@@ -2281,6 +2291,11 @@ pub fn register(m: &mut Mod) {
 
     // Passes the story mission in progress through the game's own mission-pass handler (bind it
     // under [keys], e.g. `skip_mission = "F6"`).
+    let st = shared.clone();
+    m.unbound_action("horse_cart", move |g| {
+        st.borrow_mut().cart.toggle(g);
+        Ok(())
+    });
     m.unbound_action("skip_mission", |g| match g.skip_mission() {
         Ok(true) => g.notify("Mission skipped: passing it now"),
         Ok(false) => g.notify("No story mission in progress to skip"),
@@ -4088,6 +4103,7 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     };
+    s.cart.settings.read(|k| get(k).map(String::from));
     let get_bool = |name: &str| -> Option<bool> {
         match get(name)?.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Some(true),

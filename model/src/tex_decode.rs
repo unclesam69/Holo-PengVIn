@@ -417,7 +417,7 @@ fn decode_scanline_pixels(
     }
 }
 
-fn decode_png_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
+pub(crate) fn decode_png_rgba8(bytes: &[u8]) -> Option<DecodedTexture> {
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
