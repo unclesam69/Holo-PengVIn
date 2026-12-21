@@ -360,11 +360,28 @@ impl HairSim {
         let steps = ((dt / (1.0 / 120.0)).ceil() as usize).clamp(1, 4);
         let h = dt / steps as f32;
         let g = [0.0, 0.0, -9.8 * h * h];
-        let damp = (1.0 - 9.0 * h).clamp(0.5, 1.0);
+        let damp = (1.0 - 20.0 * h).clamp(0.5, 1.0);
         let mut pushes = 0;
         for c in &mut self.chains {
             let n = c.rest.len();
-            let target: Vec<V3> = c.rest.iter().map(|p| to_world(skin(*p))).collect();
+            // The styled place, kept outside the body: a target inside a shoulder would have the
+            // pull and the collision fight every step (jitter).
+            let target: Vec<V3> = c
+                .rest
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut q = to_world(skin(*p));
+                    if i > 0 {
+                        for &(a, b, r) in &caps {
+                            if let Some(o) = push_out(q, a, b, r + GAP) {
+                                q = o;
+                            }
+                        }
+                    }
+                    q
+                })
+                .collect();
             if reset {
                 c.x.clone_from(&target);
                 c.xp.clone_from(&target);
@@ -374,14 +391,20 @@ impl HairSim {
                 c.x[0] = target[0];
                 c.xp[0] = target[0];
                 for i in 1..n {
-                    let v = mul(sub(c.x[i], c.xp[i]), damp);
+                    let mut v = mul(sub(c.x[i], c.xp[i]), damp);
+                    // No strand moves faster than 2.5 m/s relative to the world (sudden turns).
+                    let vmax = 2.5 * h;
+                    let vl = len(v);
+                    if vl > vmax {
+                        v = mul(v, vmax / vl);
+                    }
                     c.xp[i] = c.x[i];
                     c.x[i] = add(add(c.x[i], v), g);
                     // Pull back toward the styled shape: strong near the scalp, loose at the tips.
                     let t = i as f32 / (n - 1) as f32;
                     // Only the scalp end holds the styled shape firmly; lower down, gravity and the
                     // body decide (a head-relative shape points into the back when she bends).
-                    let stiff = 80.0 * (1.0 - t).powi(3) + 1.5;
+                    let stiff = 90.0 * (1.0 - t).powi(2) + 7.0;
                     let k = 1.0 - (-stiff * h).exp();
                     c.x[i] = lerp(c.x[i], target[i], k);
                 }
@@ -401,7 +424,7 @@ impl HairSim {
                         if l > 1e-6 {
                             let p = add(c.x[i - 1], mul(d, c.seg[i - 1] / l));
                             // Most of the length correction is not new speed (follow-the-leader).
-                            c.xp[i] = add(c.xp[i], mul(sub(p, c.x[i]), 0.9));
+                            c.xp[i] = add(c.xp[i], sub(p, c.x[i]));
                             c.x[i] = p;
                         }
                     }

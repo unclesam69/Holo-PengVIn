@@ -343,6 +343,15 @@ def append(arr, dt, ctype, typ, target):
     return len(j["accessors"]) - 1
 
 
+if RELEASE_HAIR:
+    # The release hair is partly weighted to the upper spine; the mod's hair physics needs every
+    # hair vertex to ride the head alone (it moves the strands itself), so it gets the head only.
+    hv = np.array([is_hair_mat(m) for m in vmat])
+    new_j[hv] = [4, 0, 0, 0]
+    new_w[hv] = [1.0, 0.0, 0.0, 0.0]
+    print(f"release hair: {hv.sum()} vertices weighted to the head only")
+
+
 # Every attribute and the full index buffer (the converter's winding) as new views.
 at["POSITION"] = append(new_pos, "<f4", 5126, "VEC3", 34962)
 j["accessors"][at["POSITION"]].update(min=new_pos.min(0).tolist(), max=new_pos.max(0).tolist())
