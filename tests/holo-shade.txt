@@ -1,0 +1,7 @@
+# Shade test: dusk, so the character is lit only by ambient light.
+clock 20:30
+weather am_sunny
+wait 45
+shot installed
+wait 15
+shot later

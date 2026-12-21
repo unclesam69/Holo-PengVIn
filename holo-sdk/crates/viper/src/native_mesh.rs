@@ -2615,6 +2615,8 @@ pub struct NativePedMeshSwap {
     pending_tex: Option<RuntimeTexture>,
     /// Flat normal map and neutral specular map replacing the host's (skin/cloth detail).
     pending_aux: [Option<RuntimeTexture>; 2],
+    /// Plain white texture for the host samplers named by toml `native_white_tex`.
+    pending_white: Option<RuntimeTexture>,
     tex_bound: bool,
     tex_backup: ShaderTextureBackup,
     /// Skin colour views (texture, view record, original 32 bytes) that show our texture.
@@ -3013,6 +3015,9 @@ pub static NATIVE_MULTI: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// Extra shader texture variables (toml `native_extra_tex`, comma list of hashes) that get the
 /// model's colour texture too: skin shaders sample detail layers (stubble, body hair) through
 /// other variables, which would otherwise keep the original character's maps.
+/// Host samplers given a plain white texture (toml `native_white_tex`, hashes): maps of the original
+/// character's (occlusion, detail) that would otherwise be read at the new model's UVs.
+pub static NATIVE_WHITE_TEX: [core::sync::atomic::AtomicU32; 8] = [const { core::sync::atomic::AtomicU32::new(0) }; 8];
 pub static NATIVE_EXTRA_TEX: [core::sync::atomic::AtomicU32; 16] = [const { core::sync::atomic::AtomicU32::new(0) }; 16];
 
 /// Logs every texture variable of every shader in `sg` (name hash, semantic hash, slot).
@@ -3765,6 +3770,7 @@ impl NativePedMeshSwap {
             new_md_sga_buf,
             pending_tex,
             pending_aux,
+            pending_white: None,
             tex_bound: false,
             tex_backup: ShaderTextureBackup::default(),
             view_swaps: Vec::new(),
@@ -5864,6 +5870,7 @@ impl NativePedMeshSwap {
             new_md_sga_buf: 0,
             pending_tex,
             pending_aux,
+            pending_white: None,
             tex_bound: false,
             tex_backup: ShaderTextureBackup::default(),
             view_swaps: Vec::new(),
@@ -5886,7 +5893,12 @@ impl NativePedMeshSwap {
             self.tex_bound = true;
             return;
         };
-        if !rt.is_ready(g) || self.pending_aux.iter().flatten().any(|t| !t.is_ready(g)) {
+        let white: Vec<u32> = NATIVE_WHITE_TEX.iter().map(|h| h.load(core::sync::atomic::Ordering::Relaxed)).filter(|&h| h != 0).collect();
+        if !white.is_empty() && self.pending_white.is_none() {
+            let name = alloc::format!("viper_white_{:x}", viper_rt::sys::now_ms() & 0xFFFF_FFFF);
+            self.pending_white = g.create_texture(&name, 4, 4, &[255u8; 64]).ok();
+        }
+        if !rt.is_ready(g) || self.pending_aux.iter().flatten().any(|t| !t.is_ready(g)) || self.pending_white.is_some_and(|t| !t.is_ready(g)) {
             return;
         }
         if let Some(tex_ptr) = resolve_runtime_texture_ptr(g, rt) {
@@ -5934,6 +5946,13 @@ impl NativePedMeshSwap {
                         crate::log!("native_mesh: sg={sg:#x} detail samplers {hs:08x?} -> flat ({n} slots)");
                         total += n;
                     }
+                }
+            }
+            if let Some(w) = self.pending_white.and_then(|t| resolve_runtime_texture_ptr(g, t)) {
+                for &sg in &self.host_sgs {
+                    let n = bind_shader_group_texture_hashes(sg, &white, w, &mut self.tex_backup);
+                    crate::log!("native_mesh: sg={sg:#x} samplers {white:08x?} -> white ({n} slots)");
+                    total += n;
                 }
             }
             crate::dlog!(

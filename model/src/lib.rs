@@ -4547,6 +4547,17 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             slot.store(h, core::sync::atomic::Ordering::Relaxed);
         }
     }
+    {
+        let mut hs = [0u32; 8];
+        if let Some(v) = get("native_white_tex") {
+            for (i, part) in v.trim().trim_matches('"').split(',').filter(|p| !p.trim().is_empty()).take(8).enumerate() {
+                hs[i] = u32::from_str_radix(part.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+            }
+        }
+        for (slot, h) in viper::native_mesh::NATIVE_WHITE_TEX.iter().zip(hs) {
+            slot.store(h, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if let Some(m) = get("native_neutral").and_then(|v| v.trim().parse::<u32>().ok()) {
         viper::native_mesh::NATIVE_NEUTRAL_MASK.store(m & 7, core::sync::atomic::Ordering::Relaxed);
     }
