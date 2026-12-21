@@ -5501,7 +5501,7 @@ impl NativePedMeshSwap {
                 private.push((cand.idx,dst,m));
                 patch.private_entry=Some((at,dst));
                 let head_id=asset.joint_names.iter().position(|n|n=="Head").and_then(|j|cand.map.get(j)).and_then(|&s|model_palette(cand.model).get(s as usize).copied());
-                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id);
+                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id,&model_palette(cand.model));
             } else {
             unsafe {
                 core::ptr::copy_nonoverlapping(built.bytes.as_ptr(), cand.gd.vb_gpu_addr as *mut u8, built.bytes.len());
@@ -8579,9 +8579,10 @@ struct Flex {
     prev:[f32;8], time:u64, speed:[f32;3], x:[[f32;3];6], v:[[f32;3];6],
     wave:[f32;2], frames:u32,
     hair:Option<crate::hair_sim::HairSim>, hair_reset:bool,
+    joints:Option<crate::joint_fix::JointFix>,
 }
 impl Flex {
-    fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>)->Option<Self>{
+    fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>,palette:&[u32])->Option<Self>{
         if a.positions.len()<12945 || order.len()!=b.vert_count as usize || b.channel_offsets[0]<128{return None;}
         let mut points=Vec::new();let mut shape=Vec::new();
         for (k,&id) in order.iter().enumerate(){
@@ -8614,8 +8615,16 @@ impl Flex {
             (Some(r),Some(_))=>{let set:alloc::collections::BTreeSet<u32>=r.vertices().collect();order.iter().enumerate().filter(|(_,i)|set.contains(i)).map(|(k,_)|k).collect()}
             _=>Vec::new(),
         };
-        let start=points.first()?.0.min(shape.first().map_or(usize::MAX,|e|e.0)).min(hair_ks.first().copied().unwrap_or(usize::MAX));
-        let end=points.last()?.0.max(shape.last().map_or(0,|e|e.0)).max(hair_ks.last().copied().unwrap_or(0))+1;
+        // Joint correction: every vertex carried by more than one bone (game bones via the palette).
+        let fix_on=crate::joint_fix::JOINT_FIX.load(core::sync::atomic::Ordering::Relaxed);
+        let bones_of:Vec<[(u32,f32);4]>=order.iter().map(|&i|{
+            let i=i as usize;
+            let (js,ws)=(a.joints.get(i).copied().unwrap_or([0;4]),a.weights.get(i).copied().unwrap_or([0.0;4]));
+            core::array::from_fn(|s|(map.get(js[s] as usize).and_then(|&m|palette.get(m as usize)).copied().unwrap_or(0),ws[s]))
+        }).collect();
+        let joint_ks:Vec<usize>=if fix_on {(0..order.len()).filter(|&k|bones_of[k].iter().filter(|e|e.1>0.04&&e.0!=0).count()>=2).collect()} else {Vec::new()};
+        let start=points.first()?.0.min(shape.first().map_or(usize::MAX,|e|e.0)).min(hair_ks.first().copied().unwrap_or(usize::MAX)).min(joint_ks.first().copied().unwrap_or(usize::MAX));
+        let end=points.last()?.0.max(shape.last().map_or(0,|e|e.0)).max(hair_ks.last().copied().unwrap_or(0)).max(joint_ks.last().copied().unwrap_or(0))+1;
         let off=b.channel_offsets[0] as usize+start*8;
         let rest:Vec<u64>=b.bytes.get(off..off+(end-start)*8)?.chunks_exact(8).map(|x|u64::from_le_bytes(x.try_into().unwrap())).collect();
         let mut inv=[0.;3];
@@ -8627,12 +8636,13 @@ impl Flex {
             (Some(r),Some(h)) if !hair_ks.is_empty()=>crate::hair_sim::HairSim::new(r,b,&rest,start,order,&a.positions,h),
             _=>None,
         };
+        let joints=if joint_ks.is_empty() {None} else {crate::joint_fix::JointFix::new(b,&rest,start,&joint_ks,&bones_of)};
         // The simulation moves the hair; the old sway keeps only the tail.
         if hair.is_some() {points.retain(|p|p.1==0);}
         for z in &mut points{z.0-=start;}for z in &mut shape{z.0-=start;}
         let tails=points.iter().filter(|p|p.1==0).count();
         crate::log!("Holo flex tail={} hair={} range={} cpu={cpu:x} gpu={gpu:x}",tails,points.len()-tails,rest.len());
-        Some(Self{waist:RiderWeights::new(b,order,a,map,tpl),ride:0.,shape,owner,cpu,gpu,off,inv,out:rest.clone(),rest,points,prev:[0.;8],time:0,speed:[0.;3],x:[[0.;3];6],v:[[0.;3];6],wave:[0.,1.],frames:0,hair,hair_reset:true})
+        Some(Self{waist:RiderWeights::new(b,order,a,map,tpl),ride:0.,shape,owner,cpu,gpu,off,inv,out:rest.clone(),rest,points,prev:[0.;8],time:0,speed:[0.;3],x:[[0.;3];6],v:[[0.;3];6],wave:[0.,1.],frames:0,hair,hair_reset:true,joints})
     }
     fn step(&mut self,now:u64,p:[f32;8],bike:bool,hair_ctx:Option<(usize,([f32;3],[f32;3],[f32;3],[f32;3]))>){
         let ms=now.saturating_sub(self.time);
@@ -8683,6 +8693,9 @@ impl Flex {
                 q[i]=(q[i] as i64+(z+if z<0.{-0.5}else{0.5}) as i64).clamp(0,if i==2{65535}else{16777215}) as u64;
             }
             self.out[k]=(q[0]<<8)|(q[1]&255)|((q[1]&0xffff00)<<24)|(q[2]<<48);
+        }
+        if let (Some(jf),Some((skel,_)))=(self.joints.as_mut(),hair_ctx) {
+            jf.step(skel,&mut self.out);
         }
         if let (Some(hs),Some((skel,world)))=(self.hair.as_mut(),hair_ctx) {
             hs.step(skel,world,dt,self.hair_reset,&mut self.out);

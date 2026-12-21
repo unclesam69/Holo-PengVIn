@@ -4605,6 +4605,8 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         viper::native_mesh::NATIVE_LOWER_MIRROR.store(v.min(2), core::sync::atomic::Ordering::Relaxed);
         let v = get("overlay_fallback").map(|v| v.trim().trim_matches('"')).map_or(false, |v| v == "true" || v == "1");
         OVERLAY_FALLBACK.store(v, core::sync::atomic::Ordering::Relaxed);
+        let v = get("joint_fix").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
+        viper::joint_fix::JOINT_FIX.store(v, core::sync::atomic::Ordering::Relaxed);
         let v = get("hair_physics").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
         viper::hair_sim::HAIR_PHYSICS.store(v, core::sync::atomic::Ordering::Relaxed);
         let v = get("native_room_scale").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
