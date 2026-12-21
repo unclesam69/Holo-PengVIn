@@ -7,7 +7,7 @@ play_as = "lucia"
 enabled = true
 remember = false
 from = "lucia"
-to = "glb:HoloSmoothBody.glb"
+to = "glb:HoloFlow.glb"
 rig = "humanoid"
 native_mesh = true
 debug = false
@@ -49,5 +49,7 @@ overlay_fallback = false
 
 # Private mesh room above the outfit part's own buffers (needed for HoloFull's 19,545 triangles).
 native_room_scale = 8
+# Damped motion for weighted hair. Leave the separate head-only strand solver off.
+hair_sway = true
 hair_physics = false
 native_helper_weights = false

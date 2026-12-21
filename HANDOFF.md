@@ -11,15 +11,15 @@ machine on 2026-12-20; addresses and offsets are for the Xbox build of GTA VI 1.
 - Port **the Holo mod**, not the separate "vicepeds" work.
 - **Never modify Windows-side files.** The Windows drives are mounted read-only; treat them as
   reference only.
-- **Private model assets stay out of git** (`.glb`, `.tex`, `.hair`, `.morph`; `private/` is
-  gitignored). The code and tools are fine to commit.
+- Only the four HoloFlow runtime files in `assets/models/` are included. Keep the raw PMX,
+  alternate models, saves, logs and backups out of Git.
 - **Back up before overwriting** anything (models, settings).
-- **Publish nothing** (no pushes, no releases) unless the user asks. The repo has no remote.
+- **Publish nothing** (no pushes, no releases) unless the user asks.
 - **In-game runs take over the user's monitor** (PengVIn runs fullscreen). Tell them before
   starting one.
 - **Stop only processes you started.**
-- The user prefers the **release (Vodka-build) hair** over the MMD hair and over other Holo
-  models' hair ("doesn't fit her").
+- The user likes the MMD part but dislikes the cylindrical strand shading and the visible
+  scalp patch on the release model. Retain the original release-haired model for comparison.
 - The user wants Holo **built into the game**, never drawn as an overlay over the frame
   (`overlay_fallback = false`: better that she doesn't load than loads as an overlay).
 
@@ -29,7 +29,7 @@ machine on 2026-12-20; addresses and offsets are for the Xbox build of GTA VI 1.
 
 | What | Where |
 |---|---|
-| This repo (git, branch `master`, no remote) | `~/Holo-PengVIn` |
+| This repo (git, branch `master`) | `~/Holo-PengVIn` |
 | Release source on Windows (read-only reference) | GitHub `unclesam69/Holo-Player-Skin` v1.0.0-beta.1, commit 952abf9; imported unchanged as commit `a7f7842` |
 | Game | `/run/media/william2/Nvme/gta6/GTA6.Xbox.v1.0.2.1/game_scarlett_master.exe` (from `~/.config/PengVIn/config.toml`) |
 | PengVIn binary | `~/.local/share/PengVIn/current/pengvin` |
@@ -64,7 +64,7 @@ Toolchain: `cargo +1.100.1`.
 ### Scripted in-game test
 
 ```bash
-SCENE=tests/holo-size.txt ROOM_SCALE=8 EXTRA_TOML='debug = true' tests/size-runs.sh private/OUTDIR HoloSmoothBody
+SCENE=tests/holo-size.txt ROOM_SCALE=8 EXTRA_TOML='debug = true' tests/size-runs.sh private/OUTDIR HoloFlow
 ```
 
 - `size-runs.sh` copies the settings file, sets `to = "glb:<MODEL>.glb"` and `native_room_scale`,
@@ -80,19 +80,19 @@ SCENE=tests/holo-size.txt ROOM_SCALE=8 EXTRA_TOML='debug = true' tests/size-runs
   drink or turn her head. Strong poses have to be checked by the user in play.
 - Scenes: `tests/holo-size.txt` (13:00, sunny, two shots) and `tests/holo-shade.txt` (20:30 dusk,
   for shading).
-- **About 1 run in 3, Holo doesn't load:** Lucia spawns in a different outfit, or the mod runs
+- **Earlier tests failed to load about 1 run in 3:** Lucia spawns in a different outfit, or the mod runs
   before her outfit is complete (log: `can't be built ... refused` or `simplified`). Just rerun;
   the scripts loop up to 3 tries.
 
 ### Rebuilding the model
 
 ```bash
-python3 tools/full_detail.py CONV_DIR "Holo PantsVer (Original Size).pmx" models/Holo.glb models/HoloSmoothBody.glb --release-hair --smooth-body --head-scale 0.87 --mouth-shift -0.017,-0.0096
+python3 tools/full_detail.py CONV_DIR "Holo PantsVer (Original Size).pmx" models/Holo.glb models/HoloFlow.glb --smooth-hair --fit-hair --smooth-body --head-scale 0.87 --mouth-shift -0.017,-0.0096
 ```
 
-- It writes `HoloSmoothBody.glb`, plus `.hair` (the hair physics rig) and `.morph` (face shapes and
+- It writes `HoloFlow.glb`, plus `.hair` (the hair physics rig) and `.morph` (face shapes and
   the list of rigid necklace vertices) beside it.
-- The `.tex` texture is reused unchanged.
+- Copy `Holo.tex` to `HoloFlow.tex` unchanged. The earlier `HoloSmoothBody` is the fallback.
 - **Pitfall:** the side files are named from the output path minus `.glb`, so writing to
   `X.glb.new` produces `X.glb.hair` and `X.glb.morph`.
 - **Pitfall (fixed):** the tool replaces `sys.argv` for the converter; its own flags are read from
@@ -136,9 +136,9 @@ python3 tools/full_detail.py CONV_DIR "Holo PantsVer (Original Size).pmx" models
 - Holo gets **private buffers** (`xmem_alloc_gpu_memory`), sized by `native_room_scale` (1–8),
   so they can be bigger than Lucia's.
 - The 16-bit index format caps each part at **65,535 vertices and 65,535 triangles**. The current
-  model is 28,548 vertices and 44,902 triangles over the two parts.
+  model is 38,259 source vertices and 65,793 triangles over the two parts.
 - If Lucia spawns in another outfit (seen: parts 2, 3, 4, 5, 9, 10, 12, 13), the motion-pair check
-  fails and Holo doesn't load.
+  fails. The mod retries and repeats the outfit step once. This does not support alternate layouts.
 - The game sometimes re-shows the original parts; the mod logs `the game showed the original
   character again ... hidden again (#N)` and re-hides them. That's normal.
 
@@ -198,19 +198,30 @@ python3 tools/full_detail.py CONV_DIR "Holo PantsVer (Original Size).pmx" models
 - The model is re-posed into the game's rest pose at install (`native_repose`).
 - glb → bind fit: scale 0.9396, glb Y up → bind Z, mirrored.
 
+### Arm alignment
+
+- The tested two-part build uses spare slots 51 and 177 on part 8 for the upper arms.
+  The fitter selected them by matching rest transforms. Slot numbers can vary by outfit.
+- With both legacy retarget options off, align the shoulder, elbow and wrist after the
+  rest-pose rotation. The measured offsets were approximately 29, 36 and 34 mm.
+  Fingers follow the wrist offset. Joint correction uses the remapped palette.
+- The user confirmed the drinking pose looked good. Check crossed arms and hand on hip
+  separately. Leave helper weights off.
+
 ### Materials and shading
 
 - Holo's material reuses Lucia's shader instances.
-- The mod binds Holo's texture to the colour samplers, and a flat normal map and a neutral
-  specular map to the detail samplers (`0cd27763`, `7c0055b9` and others).
-- Lucia's other texture slots stay bound: `c1c01cc4`, `d7c38241`, `cdb6a6b5`, `c8e8c282`,
-  `0149d3c3`, `f7589342`, `7190cd19`, `50786037`.
-- **Dark blotches in shade** (chest, arms) remain:
-  - **Not the cause:** hair occlusion (the no-hair model has them too) or low poly (smoothing
-    didn't remove them).
-  - `native_white_tex = "<hash,...>"` binds a white texture to chosen slots for testing.
-  - `c8e8c282` is a colour map. Whitening `d7c38241` was inconclusive.
-  - **`c1c01cc4` is the next one to test.**
+- On the two-part player path, `tick_texture` binds Holo's colour to `c8e8c282` and
+  `0149d3c3`, flat normals to `d7c38241` and the detail slots (`0cd27763`, `7c0055b9`,
+  `50786037`, `f7589342`, `7190cd19`), and solid grey (40,40,40) to specular `c1c01cc4`.
+  Check `viper-layout/src/game.rs` for the main texture hashes.
+- `native_white_tex` overrides the main slots after binding. Its log counts newly backed-up
+  slots. A previously saved slot can report zero and still change visibly. The last three
+  detail slots above get rebound after the white test.
+- Dusk test (20:30, am_sunny, HoloSmoothBody, room scale 8): whitening `c1c01cc4` reduced
+  the bright forearm streak but left dark patches on the torso and arm. Before arm alignment, the wrist
+  pinched in both runs when the hand rests on the hip. Poses vary between runs.
+  Earlier no-hair and smoothed models also showed blotches.
 
 ---
 
@@ -229,7 +240,7 @@ python3 tools/full_detail.py CONV_DIR "Holo PantsVer (Original Size).pmx" models
   smile, eye smile and winks.
   - Offsets are `s * R * (d * flip * 0.108)`, then multiplied by the head scale on head vertices.
   - The runtime uses `blink`, `a` and `o`.
-- **Hair weights without physics:** the head only above Y = 1.40 (glb), blending to at most 55%
+- **Original HoloSmoothBody weights:** the head only above Y = 1.40 (glb), blending to at most 55%
   Spine3 at the tips (Y = 1.02). The release's own weights made the lower half follow her back,
   which looked "glued" when she turned her head.
 - **The necklace** (PMX material `neckle-pocket`, 1,375 vertices after smoothing) is listed as
@@ -240,10 +251,11 @@ python3 tools/full_detail.py CONV_DIR "Holo PantsVer (Original Size).pmx" models
 ## 6. Settings that matter (installed `viper_model_replacement.toml`)
 
 ```toml
-to = "glb:HoloSmoothBody.glb"
+to = "glb:HoloFlow.glb"
 native_room_scale = 8         # private buffers up to 8x Lucia's
 overlay_fallback = false      # never draw over the frame
-hair_physics = false          # user: physics looked bad
+hair_physics = false          # old Verlet solver, requires head-only weights
+# hair_sway = true            # default, damped springs on the weighted hair
 native_helper_weights = false # stretched the raised arm
 # defaults (unset = on): joint_fix, face_animation
 # tests: face_hold = 1 (eyes shut) / 2 (mouth open) / 3; native_white_tex = "hash,..."; debug = true
@@ -260,8 +272,14 @@ Many other `native_*` keys come from the Vodka-era experiments and are left as t
   - Reweighting hair as a "split" looked like a split, not physics.
   - A real Verlet sim was too wiggly at first, then jittery from fighting body collisions
     (fixed by keeping targets outside the body).
-  - The user still judged it bad and wants it off unless something native exists. Nothing native
-    does.
+  - Keep that solver off for HoloFlow and HoloSmoothBody. The new `hair_sway` spring pass uses the
+    existing head/spine weights and the .hair vertex list. It runs after joint correction.
+    Head angular velocity, body turns and movement drive three damped springs. There is no
+    body collision in this mode. Check the back and shoulders during turns.
+  - HoloFlow has 2,808 moving hair vertices. Its shoulder clearance comes from rest shape
+    and weighting. In extreme poses clipping remains possible.
+  - The earlier HoloSmoothBody mesh uses 323 of the 867 rig vertices below GLB Y=1.48. The others have
+    no triangles. The first daytime run logged a peak spring offset of 44.9 mm over 600 frames.
 - **Other Holo models on the drives** (VR rip, `Holo.vrm`, Codex-made models): the hair doesn't
   fit the MMD body, per the user.
 - **Borrowing Lucia's helper-bone weights:** shoulders looked fine at idle, but the arm stretched
@@ -272,10 +290,10 @@ Many other `native_*` keys come from the Vodka-era experiments and are left as t
 
 ## 8. Suggested next steps
 
-1. Ask the user how the arms, drinking, hair turning and blinking feel in play (none of these
+1. Check crossed arms, hand on hip, hair turning and blinking in play (none of these
    can be scripted).
-2. Shading: test `native_white_tex = "c1c01cc4"` in `tests/holo-shade.txt`, and compare the chest
-   with and without it.
+2. Shading: test the remaining slots individually (`0814a7fc`, `12f4ebeb`, `cdb6a6b5`)
+   in `tests/holo-shade.txt`. Verify each binding before drawing conclusions.
 3. Loading reliability: let Holo install into other outfit-part combinations, or retry when the
    outfit settles.
 4. Pick mouth vowels from Lucia's lip bones, and maybe add the smile.

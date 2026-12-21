@@ -1804,6 +1804,11 @@ impl FrontendState {
                 // Right after a save loads or an outfit change the parts may not be in yet:
                 // try again for a while before settling on the overlay.
                 if why.contains("no skinned outfit part") && self.native_swap_retries < 20 {
+                    // A save may finish equipping Lucia after the initial redress.
+                    // Re-run the normal outfit step once, after the retry delay.
+                    if self.native_swap_retries == 0 && why.contains("pair for private Holo") {
+                        self.play_as_redressed = false;
+                    }
                     self.native_swap_retries += 1;
                     self.native_swap_retry_at = viper_rt::sys::now_ms() + 3000;
                     viper::log!("model-replacement: outfit parts not ready; trying again ({}/20)", self.native_swap_retries);
@@ -4626,6 +4631,8 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         viper::face_morph::FACE_HOLD.store(fh, core::sync::atomic::Ordering::Relaxed);
         let v = get("joint_fix").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
         viper::joint_fix::JOINT_FIX.store(v, core::sync::atomic::Ordering::Relaxed);
+        let sway = get("hair_sway").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
+        viper::native_mesh::HAIR_SWAY.store(sway, core::sync::atomic::Ordering::Relaxed);
         let v = get("hair_physics").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
         viper::hair_sim::HAIR_PHYSICS.store(v, core::sync::atomic::Ordering::Relaxed);
         let v = get("native_room_scale").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);

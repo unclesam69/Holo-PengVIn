@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a full-detail Holo: Holo.glb's rig and posing, with the original hair, ears and eyes.
 
-    python3 tools/full_detail.py CONVERTER_DIR PMX Holo.glb OUT.glb [--release-hair] [--smooth-hair] [--smooth-body]
+    python3 tools/full_detail.py CONVERTER_DIR PMX Holo.glb OUT.glb [--release-hair] [--smooth-hair] [--smooth-body] [--fit-hair]
 
 The release's Holo.glb (made by converter/build.py) re-meshed the hair, fox ears and eye pieces
 more coarsely to fit the old budget: 15,745 of the PMX's 19,545 visible triangles remain. This
@@ -14,6 +14,8 @@ is Holo.glb's, unchanged. The original vertices keep their order.
 strands rounded off; welded across UV seams so the strands don't crease there). New vertices are
 appended after the original ones.
 
+--fit-hair: soften the grooves of the MMD hair, taper it and fit the side locks around the
+shoulders. Use with --smooth-hair --head-scale 0.87 --mouth-shift -0.017,-0.0096.
 --hair-physics (with --release-hair): weight the release hair to the head only, for the mod's
 hair physics (without physics, keep its own head/spine weights).
 --release-hair: keep Holo.glb's own (re-meshed) hair instead of the PMX's; the eyes and ears are
@@ -35,6 +37,17 @@ SMOOTH_BODY = "--smooth-body" in sys.argv[5:]
 RELEASE_HAIR = "--release-hair" in sys.argv[5:]
 ARGS = list(sys.argv[5:])  # sys.argv is replaced below for the converter
 BODY = {"Dress", "Body -legs", "Body -hand", "Tails", "neckle-pocket"}
+
+
+def opt(name, default=None):
+    a = ARGS
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+
+
+HEAD_SCALE = float(opt("--head-scale", "1"))
+if "--fit-hair" in ARGS and not (not RELEASE_HAIR and SMOOTH and HEAD_SCALE == 0.87
+        and tuple(map(float, opt("--mouth-shift", "0,0").split(","))) == (-0.017, -0.0096) and "--hair-physics" not in ARGS):
+    sys.exit("--fit-hair requires the smoothed MMD hair and documented head settings without --release-hair or --hair-physics")
 
 
 def is_hair_mat(m):
@@ -408,7 +421,7 @@ def append(arr, dt, ctype, typ, target):
     return len(j["accessors"]) - 1
 
 
-if RELEASE_HAIR and "--hair-physics" not in ARGS:
+if (RELEASE_HAIR or "--fit-hair" in ARGS) and "--hair-physics" not in ARGS:
     # Without physics: the hair turns with the head down to the shoulders, and below them shares
     # its weight with the upper back more and more (55% at the tips), so a head turn carries the
     # whole hair instead of leaving the lower half glued to the back.
@@ -418,24 +431,18 @@ if RELEASE_HAIR and "--hair-physics" not in ARGS:
     spine = 0.55 * t * t * (3 - 2 * t)
     new_j[hv] = [4, 3, 0, 0]
     new_w[hv] = np.stack([1 - spine, spine, np.zeros_like(spine), np.zeros_like(spine)], 1)[hv]
-    print(f"release hair: {hv.sum()} vertices on the head, blending to the upper back below the shoulders")
+    print(f"weighted hair: {hv.sum()} vertices on the head, blending to the upper back below the shoulders")
 if RELEASE_HAIR and "--hair-physics" in ARGS:
     # The release hair is partly weighted to the upper spine; the mod's hair physics needs every
     # hair vertex to ride the head alone (it moves the strands itself), so it gets the head only.
     hv = np.array([is_hair_mat(m) for m in vmat])
     new_j[hv] = [4, 0, 0, 0]
     new_w[hv] = [1.0, 0.0, 0.0, 0.0]
-    print(f"release hair: {hv.sum()} vertices weighted to the head only")
+    print(f"weighted hair: {hv.sum()} vertices weighted to the head only")
 
 
 # --head-scale S: the head (everything on the head bone, by its weight) scaled by S about a point
 # chosen so the mouth moves by --mouth-shift DY,DZ (glb units; the game's mouth minus ours).
-def opt(name, default=None):
-    a = ARGS
-    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
-
-
-HEAD_SCALE = float(opt("--head-scale", "1"))
 factor = np.ones(len(new_pos))
 if HEAD_SCALE != 1.0:
     dy, dz = (float(x) for x in opt("--mouth-shift", "0,0").split(","))
@@ -466,6 +473,70 @@ if HEAD_SCALE != 1.0:
     wh = np.where(hair, 1.0, wh)  # face-shape offsets: none on hair
     factor = 1 - wh + wh * HEAD_SCALE
     print(f"head scaled by {HEAD_SCALE} about {np.round(pivot, 3).tolist()}: mouth {np.round(mouth, 3).tolist()} -> {np.round(new_pos[a_verts].mean(0), 3).tolist()} ({(wh > 0.01).sum()} vertices)")
+if "--fit-hair" in ARGS:
+    def ramp(a, b, x):
+        u = np.clip((x - a) / (b - a), 0, 1)
+        return u * u * (3 - 2 * u)
+
+    # Keep continuous PMX strands from the part to the ends. Pull the flared
+    # back locks in to the release silhouette and taper them toward the waist.
+    x, y, z = new_pos[hv].T.copy()
+    lower = ramp(1.56, 1.08, y)
+    x *= 1 - 0.27 * lower
+    z *= 1 - 0.18 * lower
+    y -= 0.025 * lower
+    # The side locks straddle the shoulder. Guide the front locks forward
+    # and the rear locks behind the sleeve, fading back to the original tips.
+    shoulder = ramp(1.775, 1.46, y) * ramp(1.11, 1.49, y)
+    rear = ((vmat[hv] == "Hairs 0") | np.char.startswith(vmat[hv].astype(str), "Hairs -Back")).astype(float)
+    side = ramp(0.055, 0.165, abs(x))
+    z += shoulder * (1 - rear) * (0.023 + 0.028 * side)
+    # Ease the sweep back from the temples. Let the outer layer keep its
+    # depth behind the shoulder instead of flattening the locks together.
+    depth = ramp(-0.035, -0.15, z)
+    z -= shoulder * rear * (0.072 - 0.019 * depth - 0.037 * ramp(1.54, 1.39, y) * side)
+    z -= lower * rear * (0.062 - 0.055 * depth)
+    new_pos[hv] = np.stack([x, y, z], axis=1)
+    # Let the head lead above the neck and preserve some motion at the ends.
+    back = ramp(1.750, 1.455, y) * (0.635 + 0.215 * side)
+    back += (0.55 - back) * ramp(1.32, 1.03, y)
+    new_w[hv, 0] = 1 - back
+    new_w[hv, 1] = back
+
+    # Fit a shared local surface across neighbouring strands. Move only along
+    # the surface normal, keeping UV seams together and preserving tip length.
+    from itertools import product
+    from collections import defaultdict
+    locks = np.flatnonzero(hv & (vmat != "Material 1"))
+    pts = new_pos[locks].copy()
+    radius = 0.045
+    cells = defaultdict(list)
+    for i, cell in enumerate(np.floor(pts / radius).astype(int)):
+        cells[tuple(cell)].append(i)
+    for cell, members in cells.items():
+        near = [k for d in product((-1, 0, 1), repeat=3)
+                for k in cells.get(tuple(a + b for a, b in zip(cell, d)), ())]
+        group = pts[near]
+        for k in members:
+            dp = group - pts[k]
+            weight = np.maximum(0, 1 - np.einsum("ij,ij->i", dp, dp) / radius**2)**2
+            mean = weight @ dp / weight.sum()
+            rel = dp - mean
+            vals, axes = np.linalg.eigh((rel * weight[:, None]).T @ rel)
+            if vals[1] < 1e-8:
+                continue
+            normal = axes[:, 0]
+            i = locks[k]
+            old = new_nrm[i]
+            dot = normal @ old
+            if dot < 0:
+                normal = -normal
+            amount = 0.83 * ramp(0.75, 0.20, vals[0] / vals[1])
+            new_pos[i] += normal * np.clip(mean @ normal, -0.006, 0.006) * amount
+            n = old + (normal - old) * amount
+            new_nrm[i] = n / max(np.linalg.norm(n), 1e-9)
+
+
 for name, parts in morph_data:
     lines.append(f"morph {name} " + " ".join(f"{k} {dg[0] * factor[k]:.5f} {dg[1] * factor[k]:.5f} {dg[2] * factor[k]:.5f}" for k, dg in parts))
 lines.append("rigid " + " ".join(str(k) for k in rigid))

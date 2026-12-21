@@ -4106,7 +4106,8 @@ impl NativePedMeshSwap {
                     continue;
                 }
                 let cost = c.cost.get(j).copied().unwrap_or(0.0);
-                if !(cost > 0.0 && cost <= 1.25) {
+                let upper = c.idx == 8 && matches!(asset.joint_names[j].as_str(), "L_UpperArm" | "R_UpperArm");
+                if !(cost > 0.0 && (cost <= 1.25 || upper)) {
                     continue;
                 }
                 let Some(Some(id)) = joint_ids.get(j).copied() else { continue };
@@ -4121,6 +4122,10 @@ impl NativePedMeshSwap {
                 }
                 {
                     let (dd, aa) = fit0(orig_pal[k], id).unwrap_or((-1.0, -1.0));
+                    // A twist helper can be two links away yet share the shoulder pivot.
+                    if cost > 1.25 && !(dd >= 0.0 && dd < 0.002 && aa < 1.0) {
+                        continue;
+                    }
                     crate::log!("native_mesh: comp[{}] {} -> helper slot {k} (old bone {:#x} rests {dd:.3} m, {aa:.0} deg away)", c.idx, asset.joint_names.get(j).map(|s| s.as_str()).unwrap_or("?"), orig_pal[k]);
                 }
                 pal[k] = id;
@@ -4165,7 +4170,7 @@ impl NativePedMeshSwap {
                     // Torso and legs only: the arms keep to their own part.
                     let nm_j = asset.joint_names.get(j).map(|s| s.as_str()).unwrap_or("");
                     let trunk = ["Hips", "Spine", "Spine2", "Spine3", "L_Thigh", "R_Thigh", "L_Calf", "R_Calf", "L_Foot", "R_Foot", "L_Toe", "R_Toe"];
-                    let neck = ["Spine3", "Spine2", "L_Clavicle", "R_Clavicle"];
+                    let neck = ["Spine3", "Spine2", "L_Clavicle", "R_Clavicle", "L_UpperArm", "R_UpperArm"];
                     if face_only && palette_bone_override(nm_j).is_none() {
                         if !neck.iter().any(|t| t.eq_ignore_ascii_case(nm_j)) {
                             continue;
@@ -4374,6 +4379,12 @@ impl NativePedMeshSwap {
             }
             matched.then_some((leg,body))
         } else {None};
+        // The private mesh needs both hosts. Report this before simplification
+        // can replace the retryable outfit status with a triangle budget note.
+        if room_scale() > 1.0 && motion_pair.is_none() {
+            set_install_note(String::from("no skinned outfit part pair for private Holo geometry"));
+            return None;
+        }
         // Room in each host's buffers, and what our vertices and triangles take there.
         let room: Vec<(usize, usize, usize)> = cands.iter().map(|c| host_buffer_room(c.vcl, &c.gd)).collect();
         let vpv: Vec<f32> = cands
@@ -4598,6 +4609,28 @@ impl NativePedMeshSwap {
         } else {
             Vec::new()
         };
+        // The GLB has already rotated around the spine. Align the arm pivots in
+        // that new pose, and carry the fingers with the wrist as a rigid group.
+        if !retarget_full && !retarget_arms && motion_pair.is_some() && !repose.is_empty() {
+            for side in ["L", "R"] {
+                for joint in ["UpperArm", "Forearm", "Hand"] {
+                    let name = alloc::format!("{side}_{joint}");
+                    let Some(j) = asset.joint_names.iter().position(|n| n == &name) else { continue };
+                    let Some((_, _, posed)) = repose[j] else { continue };
+                    let Some(target) = targets[j].and_then(|i| binds.get(i).copied().flatten()) else { continue };
+                    let delta = core::array::from_fn(|i| target[i] - posed[i]);
+                    if dist3(target, posed) > 0.08 { continue; }
+                    crate::log!("native_mesh: align {name} after repose {delta:.4?} m");
+                    joint_delta[j] = Some(delta);
+                    if joint == "Hand" {
+                        let prefix = alloc::format!("SKEL_{side}_Finger");
+                        for (k, n) in asset.joint_names.iter().enumerate() {
+                            if n.starts_with(&prefix) { joint_delta[k] = Some(delta); }
+                        }
+                    }
+                }
+            }
+        }
         let repose_vec = |vi: usize, f: [f32; 3], dir: bool| -> [f32; 3] {
             if repose.is_empty() {
                 return f;
@@ -4653,7 +4686,7 @@ impl NativePedMeshSwap {
                             }
                         }
                     }
-                    if retarget_arms {
+                    if !retarget_full {
                         // Joints without an offset count as zero, so the blend into the torso is smooth.
                         wsum = w.iter().filter(|x| **x > 0.0).sum::<f32>();
                     }
@@ -5532,7 +5565,11 @@ impl NativePedMeshSwap {
                 private.push((cand.idx,dst,m));
                 patch.private_entry=Some((at,dst));
                 let head_id=asset.joint_names.iter().position(|n|n=="Head").and_then(|j|cand.map.get(j)).and_then(|&s|model_palette(cand.model).get(s as usize).copied());
-                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id,&model_palette(cand.model),HELPER_MASKS.get(cand.idx).unwrap_or(&[]));
+                // Flex is built before the private palette is installed. Resolve the same
+                // bone IDs the renderer will use, including remapped forearm helpers.
+                let original = model_palette(cand.model);
+                let active = exact_pals.iter().find(|e| e.0 == cand.idx).map_or(&original, |e| &e.2);
+                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id,active,HELPER_MASKS.get(cand.idx).unwrap_or(&[]));
             } else {
             unsafe {
                 core::ptr::copy_nonoverlapping(built.bytes.as_ptr(), cand.gd.vb_gpu_addr as *mut u8, built.bytes.len());
@@ -8603,7 +8640,44 @@ impl RiderWeights {
     }
 }
 
+/// Lower-hair spring response for head/spine-weighted hair. The full strand
+/// solver takes precedence when enabled on a head-only model.
+pub static HAIR_SWAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+struct HeadMotion {
+    id: u32,
+    skeleton: usize,
+    index: usize,
+    prev: Option<[f32; 4]>,
+}
+
+impl HeadMotion {
+    fn angular_velocity(&mut self, skel: usize, dt: f32) -> Option<[f32; 3]> {
+        use crate::facial::{quat_mul, quat_normalize, SkeletonBufferView};
+        if skel != self.skeleton {
+            self.prev = None;
+            self.index = skeleton_bone_index(skel, self.id)? as usize;
+            self.skeleton = skel;
+        }
+        let view = unsafe { SkeletonBufferView::from_skeleton(skel) }?;
+        let q = view.read_object(view.bone_to_slot(self.index)?)?.rot;
+        if !q.iter().all(|v| v.is_finite()) || q.iter().map(|v| v*v).sum::<f32>() < 0.5 {
+            self.prev = None;
+            return None;
+        }
+        let q = quat_normalize(q);
+        let [x,y,z,w] = self.prev.replace(q)?;
+        let dq = quat_mul(q, [-x,-y,-z,w]);
+        // Shortest arc in object space. Ignore pose cuts instead of whipping the tips.
+        if dq[3].abs() < 0.92 { return None; }
+        let scale = if dq[3] < 0.0 { -2.0/dt } else { 2.0/dt };
+        Some(core::array::from_fn(|i| (dq[i]*scale).clamp(-4.0,4.0)))
+    }
+}
+
 struct Flex {
+    motion: Option<HeadMotion>,
+    peak_sway: f32,
     waist:Option<RiderWeights>, ride:f32, shape:Vec<(usize,[f32;3])>,
     owner:usize, cpu:usize, gpu:usize, off:usize, inv:[f32;3],
     rest:Vec<u64>, out:Vec<u64>, points:Vec<(usize,usize,f32)>,
@@ -8617,12 +8691,18 @@ impl Flex {
     fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>,palette:&[u32],skip:&[bool])->Option<Self>{
         if a.positions.len()<12945 || order.len()!=b.vert_count as usize || b.channel_offsets[0]<128{return None;}
         let mut points=Vec::new();let mut shape=Vec::new();
+        let hair_ids = crate::hair_sim::HAIR_RIG.lock().as_ref()
+            .map(|r| r.vertices().collect::<alloc::collections::BTreeSet<_>>());
+        let sway = HAIR_SWAY.load(core::sync::atomic::Ordering::Relaxed);
         for (k,&id) in order.iter().enumerate(){
             let i=id as usize;
             let p=*a.positions.get(i)?;
             let uv=*a.uvs.get(i)?;
             // RAGE packed position space is up, back, left.
-            if (7068..10665).contains(&i) && uv[0]<0.5 && uv[1]>0.5 && matches!(a.joints.get(i)?[0],3|4) {
+            let is_hair = hair_ids.as_ref().map_or_else(
+                || (7068..10665).contains(&i) && uv[0]<0.5 && uv[1]>0.5 && a.joints.get(i).is_some_and(|j| matches!(j[0],3|4)),
+                |ids| ids.contains(&id));
+            if is_hair {
                 let rear=ease((0.055-p[2])/0.145);
                 let bend=ease((1.735-p[1])/0.32)*rear;
                 let tip=ease((1.51-p[1])/0.43);
@@ -8634,10 +8714,11 @@ impl Flex {
                     shape.push((k,[0.,0.026*band*ease((0.10-p[2])/0.16),-p[0]*band*0.13]));
                 }
             }
-            let (base,t)=if i>=11540 && uv[0]>0.5 && uv[1]<0.5 {
+            let (base,t)=if !is_hair && i>=11540 && uv[0]>0.5 && uv[1]<0.5 {
                 (0,(0.99-p[1])/0.78)
-            }else if (7068..10665).contains(&i) && uv[0]<0.5 && uv[1]>0.5 && matches!(a.joints.get(i)?[0],3|4){
-                (3,(1.68-p[1])/0.57)
+            }else if is_hair {
+                // Below the lowest triangle shared with the fixed hair cap.
+                (3,(1.48-p[1])/0.50)
             }else{continue};
             if t>0.0 {points.push((k,base,t.min(1.0)));}
         }
@@ -8681,11 +8762,13 @@ impl Flex {
         let joints=if joint_ks.is_empty() {None} else {crate::joint_fix::JointFix::new(b,&rest,start,&joint_ks,&bones_of)};
         let face=match &fshapes {Some(f) if !face_ks.is_empty()=>crate::face_morph::FaceAnim::new(f,b,&rest,start,order,&a.positions),_=>None};
         // The simulation moves the hair; the old sway keeps only the tail.
-        if hair.is_some() {points.retain(|p|p.1==0);}
+        if hair.is_some() || !sway {points.retain(|p|p.1==0);}
         for z in &mut points{z.0-=start;}for z in &mut shape{z.0-=start;}
         let tails=points.iter().filter(|p|p.1==0).count();
         crate::log!("Holo flex tail={} hair={} range={} cpu={cpu:x} gpu={gpu:x}",tails,points.len()-tails,rest.len());
-        Some(Self{waist:RiderWeights::new(b,order,a,map,tpl),ride:0.,shape,owner,cpu,gpu,off,inv,out:rest.clone(),rest,points,prev:[0.;8],time:0,speed:[0.;3],x:[[0.;3];6],v:[[0.;3];6],wave:[0.,1.],frames:0,hair,hair_reset:true,joints,face})
+        let motion = head_id.filter(|_| points.len() > tails)
+            .map(|id| HeadMotion { id, skeleton: 0, index: 0, prev: None });
+        Some(Self{motion,peak_sway:0.0,waist:RiderWeights::new(b,order,a,map,tpl),ride:0.,shape,owner,cpu,gpu,off,inv,out:rest.clone(),rest,points,prev:[0.;8],time:0,speed:[0.;3],x:[[0.;3];6],v:[[0.;3];6],wave:[0.,1.],frames:0,hair,hair_reset:true,joints,face})
     }
     fn step(&mut self,now:u64,p:[f32;8],bike:bool,hair_ctx:Option<(usize,([f32;3],[f32;3],[f32;3],[f32;3]))>){
         let ms=now.saturating_sub(self.time);
@@ -8694,6 +8777,7 @@ impl Flex {
         self.prev=p;self.time=now;
         let d=[p[0]-old[0],p[1]-old[1],p[2]-old[2]];
         if ms>180 || d.iter().any(|z|z.abs()>1.8){
+            if let Some(m) = &mut self.motion { m.prev = None; }
             self.speed=[0.;3];self.v=[[0.;3];6];self.x=[[0.;3];6];self.hair_reset=true;return;
         }
         let dt=ms as f32*0.001;
@@ -8707,6 +8791,15 @@ impl Flex {
         let turn=((p[3]*old[4]-p[4]*old[3])/dt).clamp(-4.,4.);
         let pace=(vel[1].abs()+vel[0].abs()).min(7.);
         let head=|i:usize|((p[i]-old[i])/dt).clamp(-1.,1.);
+        let [pitch,roll,yaw] = self.motion.as_mut()
+            .and_then(|m| m.angular_velocity(hair_ctx?.0, dt)).unwrap_or([0.0;3]);
+        // Lag turns at the back of the head. Keep inward travel small near the back.
+        // Packed axes are up, back, lateral. All spring targets are in metres.
+        let hair_goal = [
+            (0.002*pace-0.009*head(7)).clamp(-0.012,0.018),
+            (0.006*pace+0.001*front-0.014*pitch).clamp(-0.009,0.042),
+            (0.021*yaw+0.018*roll-0.013*turn-0.002*side-0.012*head(5)).clamp(-0.065,0.065),
+        ];
         let steps=(ms+7)/8;
         let h=dt/steps as f32;
         for _ in 0..steps{
@@ -8714,10 +8807,10 @@ impl Flex {
             let sway=self.wave[0];
             let goals=[
                 [0.010*sway+0.017*pace+0.003*up,0.025*pace+0.003*front,0.072*sway-0.039*turn-0.006*side],
-                [0.003*pace-0.016*head(7),0.009*pace+0.001*front+0.015*head(6),0.004*sway-0.015*turn-0.002*side-0.028*head(5)]
+                hair_goal
             ];
             for j in 0..6{
-                let w=if j<3{10.0}else{16.0};
+                let w=if j<3{10.0}else{22.0};
                 for a in 0..3{
                     let target=if j%3==0 {goals[j/3][a]}else{self.x[j-1][a]};
                     self.v[j][a]+=h*(w*w*(target-self.x[j][a])-1.53*w*self.v[j][a]);
@@ -8725,23 +8818,31 @@ impl Flex {
                 }
             }
         }
-        self.out.copy_from_slice(&self.rest);
-        for &(k,base,t) in &self.points {
-            let u=t*2.;let j=base+(u as usize).min(1);let f=u-(j-base) as f32;
-            let r=self.rest[k];let mut q=[(r>>8)&0xffffff, (r&255)|((r>>24)&0xffff00),r>>48];
-            for i in 0..3 {
-                let limit=if base==0{[0.14,0.20,0.26]}else{[0.04,0.075,0.10]};
-                let delta=((1.-f)*self.x[j][i]+f*self.x[j+1][i]).clamp(-limit[i],limit[i]);
-                let z=delta*t*t*self.inv[i];
-                q[i]=(q[i] as i64+(z+if z<0.{-0.5}else{0.5}) as i64).clamp(0,if i==2{65535}else{16777215}) as u64;
+        if self.motion.is_some() {
+            let [up, back, lateral] = self.x[5];
+            self.peak_sway = self.peak_sway.max(glb::sqrt_f32(up*up + back*back + lateral*lateral));
+            if self.frames == 599 {
+                crate::log!("hair sway: peak spring displacement {:.1} mm over 600 frames", self.peak_sway * 1000.0);
             }
-            self.out[k]=(q[0]<<8)|(q[1]&255)|((q[1]&0xffff00)<<24)|(q[2]<<48);
         }
+        self.out.copy_from_slice(&self.rest);
         if let (Some(fa),Some((skel,_)))=(self.face.as_mut(),hair_ctx) {
             fa.step(skel,ms as f32/1000.0,&mut self.out);
         }
         if let (Some(jf),Some((skel,_)))=(self.joints.as_mut(),hair_ctx) {
             jf.step(skel,&mut self.out);
+        }
+        // Add sway to the corrected vertex so the joint pass cannot erase it.
+        for &(k,base,t) in &self.points {
+            let u=t*2.;let j=base+(u as usize).min(1);let f=u-(j-base) as f32;
+            let r=if base==0 {self.rest[k]} else {self.out[k]};let mut q=[(r>>8)&0xffffff, (r&255)|((r>>24)&0xffff00),r>>48];
+            for i in 0..3 {
+                let limit=if base==0{[0.14,0.20,0.26]}else{[0.022,0.045,0.070]};
+                let delta=((1.-f)*self.x[j][i]+f*self.x[j+1][i]).clamp(-limit[i],limit[i]);
+                let z=delta*t*t*self.inv[i];
+                q[i]=(q[i] as i64+(z+if z<0.{-0.5}else{0.5}) as i64).clamp(0,if i==2{65535}else{16777215}) as u64;
+            }
+            self.out[k]=(q[0]<<8)|(q[1]&255)|((q[1]&0xffff00)<<24)|(q[2]<<48);
         }
         if let (Some(hs),Some((skel,world)))=(self.hair.as_mut(),hair_ctx) {
             hs.step(skel,world,dt,self.hair_reset,&mut self.out);

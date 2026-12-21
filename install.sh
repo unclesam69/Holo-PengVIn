@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Builds Holo Player Skin for PengVIn and installs it into PengVIn's mods folder.
 #
-#   ./install.sh [folder with Holo.glb and Holo.tex]
-#
-# The model folder is needed the first time (Setup's local/models on Windows holds them). The
-# model and textures go to the mod's private data folder, never into this repository.
+#   ./install.sh [optional folder containing legacy Holo.glb and Holo.tex]
+# The tested HoloFlow model is included. Preserve existing settings and back up
+# any locally modified model files before installing replacements.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -26,14 +25,23 @@ if [ ! -f "$data/mods/viper_model_replacement.toml" ]; then
   install -m 0644 "$here/package/viper_model_replacement.toml" "$data/mods/viper_model_replacement.toml"
 fi
 
+install_model() {
+  local src="$1" dst="$data/mods/models/${1##*/}"
+  if [[ -f "$dst" ]]; then
+    cmp -s "$src" "$dst" && return 0
+    cp --backup=numbered -- "$dst" "$dst.bak"
+  fi
+  install -m 0644 "$src" "$dst"
+}
+
+for ext in glb tex hair morph; do
+  install_model "$here/assets/models/HoloFlow.$ext"
+done
 if [ $# -ge 1 ]; then
   for f in Holo.glb Holo.tex; do
-    install -m 0644 "$1/$f" "$data/mods/models/$f"
+    install_model "$1/$f"
   done
 fi
-for f in Holo.glb Holo.tex; do
-  [ -f "$data/mods/models/$f" ] || { echo "missing $data/mods/models/$f: pass the folder holding it" >&2; exit 1; }
-done
 
 echo "Installed to $pkg"
 echo "Model data in $data/mods/models"

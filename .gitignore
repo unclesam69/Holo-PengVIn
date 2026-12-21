@@ -2,3 +2,11 @@ target/
 private/
 *.glb
 *.tex
+*.hair
+*.morph
+*.pmx
+__pycache__/
+!assets/models/HoloFlow.glb
+!assets/models/HoloFlow.tex
+!assets/models/HoloFlow.hair
+!assets/models/HoloFlow.morph
