@@ -3018,6 +3018,11 @@ pub static NATIVE_MULTI: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// Host samplers given a plain white texture (toml `native_white_tex`, hashes): maps of the original
 /// character's (occlusion, detail) that would otherwise be read at the new model's UVs.
 pub static NATIVE_WHITE_TEX: [core::sync::atomic::AtomicU32; 8] = [const { core::sync::atomic::AtomicU32::new(0) }; 8];
+/// Copy the original character's helper-bone weights (shoulder, elbow, wrist correctives the game
+/// drives itself) onto the nearest new-model vertices (toml `native_helper_weights`, default on).
+pub static NATIVE_HELPER_WEIGHTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Vertices of each built part (outfit index, built order) that took helper weights.
+pub static HELPER_MASKS: mask_store::Slot = mask_store::Slot::new();
 pub static NATIVE_EXTRA_TEX: [core::sync::atomic::AtomicU32; 16] = [const { core::sync::atomic::AtomicU32::new(0) }; 16];
 
 /// Logs every texture variable of every shader in `sg` (name hash, semantic hash, slot).
@@ -4961,6 +4966,14 @@ impl NativePedMeshSwap {
                 }
             }
             built_parts.clear();
+            let helper_sample = if motion_pair.is_some() && NATIVE_HELPER_WEIGHTS.load(core::sync::atomic::Ordering::Relaxed) {
+                Some(HelperSample::from_parts(cands.iter().map(|c| {
+                    let pal = exact_pals.iter().find(|e| e.0 == c.idx).map(|e| e.3.clone()).unwrap_or_else(|| model_palette(c.model));
+                    (c.idx, c.gd.vdecl, c.gd.vb, c.gd.vb_gpu_addr, pal)
+                })))
+            } else {
+                None
+            };
             let mut overflow = false;
             for (ci, cand) in cands.iter().enumerate() {
                 let tris: Vec<[u32; 3]> = asset
@@ -5064,6 +5077,19 @@ impl NativePedMeshSwap {
                         .iter()
                         .map(|i| wsorted[sub(i)].1.map(|j| cand.map.get(j as usize).copied().unwrap_or(0)))
                         .collect()
+                };
+                let (p_w, p_idx) = {
+                    let (mut p_w, mut p_idx) = (p_w, p_idx);
+                    let mut mask = alloc::vec![false; order.len()];
+                    if let (Some(hs), false) = (helper_sample.as_ref(), rigid) {
+                        let pal = exact_pals.iter().find(|e| e.0 == cand.idx).map(|e| e.2.clone()).unwrap_or_else(|| model_palette(cand.model));
+                        let orig = exact_pals.iter().find(|e| e.0 == cand.idx).map(|e| e.3.clone()).unwrap_or_else(|| pal.clone());
+                        let own: Vec<u32> = cand.map.iter().filter_map(|&k| pal.get(k as usize).copied()).collect();
+                        let n = hs.transfer(&p_vs, &mut p_w, &mut p_idx, &pal, &orig, &own, &mut mask);
+                        crate::log!("native_mesh: comp[{}] {n} of {} vertices took the original character's helper-bone weights", cand.idx, order.len());
+                    }
+                    HELPER_MASKS.put(cand.idx, mask);
+                    (p_w, p_idx)
                 };
                 if crate::debug::enabled() {
                     // Vertices weighted (> 10%) to a palette bone more than 0.6 m away in bind pose.
@@ -5501,7 +5527,7 @@ impl NativePedMeshSwap {
                 private.push((cand.idx,dst,m));
                 patch.private_entry=Some((at,dst));
                 let head_id=asset.joint_names.iter().position(|n|n=="Head").and_then(|j|cand.map.get(j)).and_then(|&s|model_palette(cand.model).get(s as usize).copied());
-                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id,&model_palette(cand.model));
+                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id,&model_palette(cand.model),HELPER_MASKS.get(cand.idx).unwrap_or(&[]));
             } else {
             unsafe {
                 core::ptr::copy_nonoverlapping(built.bytes.as_ptr(), cand.gd.vb_gpu_addr as *mut u8, built.bytes.len());
@@ -8582,7 +8608,7 @@ struct Flex {
     joints:Option<crate::joint_fix::JointFix>,
 }
 impl Flex {
-    fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>,palette:&[u32])->Option<Self>{
+    fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>,palette:&[u32],skip:&[bool])->Option<Self>{
         if a.positions.len()<12945 || order.len()!=b.vert_count as usize || b.channel_offsets[0]<128{return None;}
         let mut points=Vec::new();let mut shape=Vec::new();
         for (k,&id) in order.iter().enumerate(){
@@ -8622,7 +8648,7 @@ impl Flex {
             let (js,ws)=(a.joints.get(i).copied().unwrap_or([0;4]),a.weights.get(i).copied().unwrap_or([0.0;4]));
             core::array::from_fn(|s|(map.get(js[s] as usize).and_then(|&m|palette.get(m as usize)).copied().unwrap_or(0),ws[s]))
         }).collect();
-        let joint_ks:Vec<usize>=if fix_on {(0..order.len()).filter(|&k|bones_of[k].iter().filter(|e|e.1>0.04&&e.0!=0).count()>=2).collect()} else {Vec::new()};
+        let joint_ks:Vec<usize>=if fix_on {(0..order.len()).filter(|&k|!skip.get(k).copied().unwrap_or(false)).filter(|&k|bones_of[k].iter().filter(|e|e.1>0.04&&e.0!=0).count()>=2).collect()} else {Vec::new()};
         let start=points.first()?.0.min(shape.first().map_or(usize::MAX,|e|e.0)).min(hair_ks.first().copied().unwrap_or(usize::MAX)).min(joint_ks.first().copied().unwrap_or(usize::MAX));
         let end=points.last()?.0.max(shape.last().map_or(0,|e|e.0)).max(hair_ks.last().copied().unwrap_or(0)).max(joint_ks.last().copied().unwrap_or(0))+1;
         let off=b.channel_offsets[0] as usize+start*8;
@@ -8734,3 +8760,139 @@ impl NativePedMeshSwap {
     }
 }
 
+
+
+/// The original character's skinned vertices (all outfit parts), for copying its helper-bone
+/// weights: positions in vertex space and (bone id, weight) per influence.
+pub struct HelperSample {
+    pts: Vec<([f32; 3], [(u32, f32); 4])>,
+    grid: alloc::collections::BTreeMap<(i32, i32, i32), Vec<u32>>,
+}
+
+const HELPER_CELL: f32 = 0.03;
+
+impl HelperSample {
+    pub fn from_parts(parts: impl Iterator<Item = (usize, usize, usize, usize, Vec<u32>)>) -> Self {
+        let mut pts = Vec::new();
+        for (idx, vdecl, vb, cpu, pal) in parts {
+            let Some(tpl) = (unsafe { SoaTemplate::from_live(vdecl, vb) }) else { continue };
+            if !plausible(cpu) || tpl.strides[0] != 8 || tpl.strides[16] != 4 || !matches!(tpl.strides[20], 4 | 16) {
+                crate::log!("helper weights: comp[{idx}] layout not readable (strides {} {} {})", tpl.strides[0], tpl.strides[16], tpl.strides[20]);
+                continue;
+            }
+            let n = tpl.orig_vert_count as usize;
+            let h = |w: usize| f32::from_bits(tpl.header_u32.get(w).copied().unwrap_or(0));
+            let (o, sc) = ([h(24), h(25), h(26)], [h(28), h(29), h(30)]);
+            let (op, ow, oi) = (tpl.old_offsets[0] as usize, tpl.old_offsets[16] as usize, tpl.old_offsets[20] as usize);
+            let before = pts.len();
+            for v in 0..n {
+                let r = unsafe { rd::<u64>(cpu + op + v * 8) };
+                let q = [(r >> 8) & 0xffffff, (r & 255) | ((r >> 24) & 0xffff00), r >> 48];
+                let pos = [o[0] + q[0] as f32 * sc[0], o[1] + q[1] as f32 * sc[1], o[2] + q[2] as f32 * sc[2]];
+                let w = unsafe { rd::<[u8; 4]>(cpu + ow + v * 4) };
+                let mut inf = [(0u32, 0.0f32); 4];
+                for k in 0..4 {
+                    let slot = if tpl.strides[20] == 4 {
+                        unsafe { rd::<u8>(cpu + oi + v * 4 + k) as usize }
+                    } else {
+                        unsafe { rd::<u32>(cpu + oi + v * 16 + k * 4) as usize }
+                    };
+                    inf[k] = (pal.get(slot).copied().unwrap_or(0), w[k] as f32 / 255.0);
+                }
+                if pos.iter().all(|x| x.is_finite()) {
+                    pts.push((pos, inf));
+                }
+            }
+            crate::log!("helper weights: comp[{idx}] {} vertices read", pts.len() - before);
+        }
+        let mut grid: alloc::collections::BTreeMap<(i32, i32, i32), Vec<u32>> = Default::default();
+        for (i, p) in pts.iter().enumerate() {
+            grid.entry(Self::cell(p.0)).or_default().push(i as u32);
+        }
+        Self { pts, grid }
+    }
+
+    fn cell(p: [f32; 3]) -> (i32, i32, i32) {
+        ((p[0] / HELPER_CELL).floor() as i32, (p[1] / HELPER_CELL).floor() as i32, (p[2] / HELPER_CELL).floor() as i32)
+    }
+
+    /// For each vertex: the nearest original vertex within 3 cm lends its weights on bones the new
+    /// model doesn't use itself (`own`) and that this part's palette still carries unchanged.
+    pub fn transfer(&self, pos: &[[f32; 3]], w: &mut [[f32; 4]], idx: &mut [[u16; 4]], pal: &[u32], orig: &[u32], own: &[u32], mask: &mut [bool]) -> usize {
+        let mut changed = 0;
+        for k in 0..pos.len() {
+            let p = pos[k];
+            let c = Self::cell(p);
+            let (mut best, mut bd) = (u32::MAX, HELPER_CELL * HELPER_CELL);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(v) = self.grid.get(&(c.0 + dx, c.1 + dy, c.2 + dz)) {
+                            for &i in v {
+                                let q = self.pts[i as usize].0;
+                                let d = (q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2);
+                                if d < bd {
+                                    (best, bd) = (i, d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if best == u32::MAX {
+                continue;
+            }
+            let mut helpers: Vec<(u16, f32)> = Vec::new();
+            for &(id, hw) in &self.pts[best as usize].1 {
+                if hw < 0.02 || id == 0 || own.contains(&id) {
+                    continue;
+                }
+                let Some(slot) = (0..pal.len()).find(|&s| pal[s] == id && orig.get(s) == Some(&id)) else { continue };
+                helpers.push((slot as u16, hw));
+            }
+            let share: f32 = helpers.iter().map(|h| h.1).sum();
+            if helpers.is_empty() || share < 0.03 {
+                continue;
+            }
+            let share = share.min(0.8);
+            let total: f32 = helpers.iter().map(|h| h.1).sum();
+            let mut all: Vec<(u16, f32)> = (0..4).filter(|&s| w[k][s] > 0.0).map(|s| (idx[k][s], w[k][s] * (1.0 - share))).collect();
+            all.extend(helpers.iter().map(|&(s, hw)| (s, hw / total * share)));
+            all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+            all.truncate(4);
+            let sum: f32 = all.iter().map(|e| e.1).sum::<f32>().max(1e-6);
+            let mut nw = [0.0f32; 4];
+            let mut ni = [all[0].0; 4];
+            for (s, e) in all.iter().enumerate() {
+                nw[s] = e.1 / sum;
+                ni[s] = e.0;
+            }
+            w[k] = nw;
+            idx[k] = ni;
+            mask[k] = true;
+            changed += 1;
+        }
+        changed
+    }
+}
+
+/// Lock-free-enough store for per-part vertex masks (written while building, read by the flex).
+pub mod mask_store {
+    use alloc::vec::Vec;
+    pub struct Slot(core::cell::UnsafeCell<Vec<(usize, Vec<bool>)>>);
+    unsafe impl Sync for Slot {}
+    impl Slot {
+        pub const fn new() -> Self {
+            Self(core::cell::UnsafeCell::new(Vec::new()))
+        }
+        /// Called from the mod's frame thread only.
+        pub fn put(&self, idx: usize, mask: Vec<bool>) {
+            let v = unsafe { &mut *self.0.get() };
+            v.retain(|e| e.0 != idx);
+            v.push((idx, mask));
+        }
+        pub fn get(&self, idx: usize) -> Option<&[bool]> {
+            unsafe { &*self.0.get() }.iter().find(|e| e.0 == idx).map(|e| e.1.as_slice())
+        }
+    }
+}
