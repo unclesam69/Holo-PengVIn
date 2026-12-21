@@ -69,6 +69,7 @@ pub mod menu;
 pub mod native_mesh;
 pub mod hair_sim;
 pub mod joint_fix;
+pub mod face_morph;
 pub mod native_vehicle;
 pub mod outfit_drawables;
 pub mod ped_state;

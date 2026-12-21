@@ -49,3 +49,5 @@ overlay_fallback = false
 
 # Private mesh room above the outfit part's own buffers (needed for HoloFull's 19,545 triangles).
 native_room_scale = 8
+hair_physics = false
+native_helper_weights = false

@@ -1716,6 +1716,19 @@ impl FrontendState {
             None => viper::dlog!("hair physics: no rig at '{hair_path}'"),
         }
         *viper::hair_sim::HAIR_RIG.lock() = rig;
+        // Face shapes next to the model (`<stem>.morph`, tools/full_detail.py): blink and mouth.
+        let morph_path = match full.rfind('.') {
+            Some(i) => alloc::format!("{}.morph", &full[..i]),
+            None => alloc::format!("{full}.morph"),
+        };
+        let morph_wide: Vec<u16> = morph_path.encode_utf16().collect();
+        let shapes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&morph_wide], ""), 8 * 1024 * 1024)
+            .and_then(|b| core::str::from_utf8(&b).ok().and_then(viper::face_morph::FaceShapes::parse));
+        match &shapes {
+            Some(f) => viper::log!("face animation: {} shapes from '{morph_path}'", f.shapes.len()),
+            None => viper::dlog!("face animation: no shapes at '{morph_path}'"),
+        }
+        *viper::face_morph::FACE_SHAPES.lock() = shapes;
         let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
             if b.len() < 8 {
                 return None;
@@ -4607,6 +4620,10 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         OVERLAY_FALLBACK.store(v, core::sync::atomic::Ordering::Relaxed);
         let hw = get("native_helper_weights").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
         viper::native_mesh::NATIVE_HELPER_WEIGHTS.store(hw, core::sync::atomic::Ordering::Relaxed);
+        let fa = get("face_animation").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
+        viper::face_morph::FACE_ANIMATION.store(fa, core::sync::atomic::Ordering::Relaxed);
+        let fh = get("face_hold").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        viper::face_morph::FACE_HOLD.store(fh, core::sync::atomic::Ordering::Relaxed);
         let v = get("joint_fix").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
         viper::joint_fix::JOINT_FIX.store(v, core::sync::atomic::Ordering::Relaxed);
         let v = get("hair_physics").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");

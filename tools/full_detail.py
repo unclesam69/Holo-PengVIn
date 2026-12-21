@@ -14,6 +14,8 @@ is Holo.glb's, unchanged. The original vertices keep their order.
 strands rounded off; welded across UV seams so the strands don't crease there). New vertices are
 appended after the original ones.
 
+--hair-physics (with --release-hair): weight the release hair to the head only, for the mod's
+hair physics (without physics, keep its own head/spine weights).
 --release-hair: keep Holo.glb's own (re-meshed) hair instead of the PMX's; the eyes and ears are
 still restored. --smooth-body: the same subdivision on the dress, arms, hands, legs, tail and
 pendant (not the face, so its features stay sharp).
@@ -31,6 +33,7 @@ conv, pmx, src, dst = sys.argv[1:5]
 SMOOTH = "--smooth-hair" in sys.argv[5:]
 SMOOTH_BODY = "--smooth-body" in sys.argv[5:]
 RELEASE_HAIR = "--release-hair" in sys.argv[5:]
+ARGS = list(sys.argv[5:])  # sys.argv is replaced below for the converter
 BODY = {"Dress", "Body -legs", "Body -hand", "Tails", "neckle-pocket"}
 
 
@@ -331,6 +334,68 @@ open(dst[: -len(".glb")] + ".hair", "w").write("\n".join(hair_lines) + "\n")
 print(f"hair rig: {len(roots)} chains, {(vchain >= 0).sum()} hair vertices -> {dst[:-4]}.hair")
 
 
+# Face shapes (blink, vowels, smile, winks) from the PMX's vertex morphs, as glb-space offsets on
+# the glb's vertices (each glb vertex is PMX vertex ids[k]; the head is the PMX's scaled by s, R).
+FACE_MORPHS = {"まばたき": "blink", "ウィンク": "wink_l", "ウィンク右": "wink_r", "あ": "a", "い": "i",
+               "う": "u", "え": "e", "お": "o", "にっこり": "smile", "笑い": "eye_smile"}
+pm = runpy.run_path(f"{conv}/pmx.py", run_name="pmxlib")
+pf, pval, ptxt, pget = pm["f"], pm["val"], pm["txt"], pm["get"]
+morphs = []
+for _ in range(pval()):
+    name, _en = ptxt(), ptxt()
+    _panel, typ = pget("2B")
+    cnt = pval()
+    if typ == 1:
+        ent = [(pval({1: "B", 2: "H", 4: "i"}[pm["v"]]), *pget("3f")) for _ in range(cnt)]
+    elif typ == 0:
+        ent = [(pval({1: "b", 2: "h", 4: "i"}[pm["mo"]]), pval("f")) for _ in range(cnt)]
+    else:
+        size = {2: pm["b"] + 28, 3: pm["v"] + 16, 4: pm["v"] + 16, 5: pm["v"] + 16, 6: pm["v"] + 16, 7: pm["v"] + 16,
+                8: pm["m"] + 1 + 28 * 4, 9: pm["mo"] + 4, 10: pm["rb"] + 1 + 24}[typ]
+        pf.read(cnt * size)
+        ent = []
+    morphs.append((name, typ, ent))
+
+
+def morph_offsets(mi, w=1.0, depth=0):
+    name, typ, ent = morphs[mi]
+    out = {}
+    if typ == 1:
+        for vi, x, y, z in ent:
+            out[vi] = out.get(vi, 0) + np.array([x, y, z]) * w
+    elif typ == 0 and depth < 4:
+        for sub_i, sw in ent:
+            for vi, d in morph_offsets(sub_i, w * sw, depth + 1).items():
+                out[vi] = out.get(vi, 0) + d
+    return out
+
+
+ids = np.asarray(g["ids"])
+by_pmx = {}
+for k, pv in enumerate(ids):
+    by_pmx.setdefault(int(pv), []).append(k)
+flip = np.array([-1.0, 1.0, -1.0])
+lines = ["holo-morph 1"]
+morph_data = []
+for mi, (name, typ, _) in enumerate(morphs):
+    if name not in FACE_MORPHS:
+        continue
+    offs = morph_offsets(mi)
+    parts = []
+    for pv, d in offs.items():
+        dg = s * (R @ (d * flip * 0.108))
+        if np.linalg.norm(dg) < 1e-5:
+            continue
+        for k in by_pmx.get(pv, []):
+            parts.append((k, dg))
+    morph_data.append((FACE_MORPHS[name], parts))
+    print(f"face shape {FACE_MORPHS[name]}: {len(parts)} vertices")
+# Vertices the mod leaves on their own bones (no borrowed helper weights or joint correction):
+# the necklace pouch and its strap.
+rigid = [k for k in range(len(vmat)) if vmat[k] == "neckle-pocket"]
+print(f"rigid (necklace): {len(rigid)} vertices")
+
+
 
 def append(arr, dt, ctype, typ, target):
     data = np.ascontiguousarray(arr, dtype=dt).tobytes()
@@ -343,13 +408,68 @@ def append(arr, dt, ctype, typ, target):
     return len(j["accessors"]) - 1
 
 
-if RELEASE_HAIR:
+if RELEASE_HAIR and "--hair-physics" not in ARGS:
+    # Without physics: the hair turns with the head down to the shoulders, and below them shares
+    # its weight with the upper back more and more (55% at the tips), so a head turn carries the
+    # whole hair instead of leaving the lower half glued to the back.
+    hv = np.array([is_hair_mat(m) for m in vmat])
+    y = new_pos[: len(vmat), 1]
+    t = np.clip((1.40 - y) / (1.40 - 1.02), 0.0, 1.0)
+    spine = 0.55 * t * t * (3 - 2 * t)
+    new_j[hv] = [4, 3, 0, 0]
+    new_w[hv] = np.stack([1 - spine, spine, np.zeros_like(spine), np.zeros_like(spine)], 1)[hv]
+    print(f"release hair: {hv.sum()} vertices on the head, blending to the upper back below the shoulders")
+if RELEASE_HAIR and "--hair-physics" in ARGS:
     # The release hair is partly weighted to the upper spine; the mod's hair physics needs every
     # hair vertex to ride the head alone (it moves the strands itself), so it gets the head only.
     hv = np.array([is_hair_mat(m) for m in vmat])
     new_j[hv] = [4, 0, 0, 0]
     new_w[hv] = [1.0, 0.0, 0.0, 0.0]
     print(f"release hair: {hv.sum()} vertices weighted to the head only")
+
+
+# --head-scale S: the head (everything on the head bone, by its weight) scaled by S about a point
+# chosen so the mouth moves by --mouth-shift DY,DZ (glb units; the game's mouth minus ours).
+def opt(name, default=None):
+    a = ARGS
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+
+
+HEAD_SCALE = float(opt("--head-scale", "1"))
+factor = np.ones(len(new_pos))
+if HEAD_SCALE != 1.0:
+    dy, dz = (float(x) for x in opt("--mouth-shift", "0,0").split(","))
+    a_verts = [k for name, parts in morph_data if name == "a" for k, _ in parts]
+    mouth = new_pos[a_verts].mean(0)
+    target = mouth + np.array([0.0, dy, dz])
+    pivot = (target - HEAD_SCALE * mouth) / (1 - HEAD_SCALE)
+    wh = np.zeros(len(new_pos))
+    for slot in range(4):
+        wh += np.where(new_j[:, slot] == 4, new_w[:, slot], 0.0)
+    moved = pivot + HEAD_SCALE * (new_pos - pivot)
+    disp = wh[:, None] * (moved - new_pos)
+    # Hair keeps its length and width: above eye level it scales with the head; below, each strand
+    # follows the scalp above it, blending to the move of the head's centre 25 cm further down.
+    hair = np.zeros(len(new_pos), bool)
+    hair[: len(vmat)] = [is_hair_mat(m) for m in vmat]
+    eyes = [k for name, parts in morph_data if name == "blink" for k, _ in parts]
+    ycap = new_pos[eyes, 1].mean()
+    cap = new_pos.copy()
+    cap[:, 1] = np.maximum(cap[:, 1], ycap)
+    cap_disp = (HEAD_SCALE - 1) * (cap - pivot)
+    centre = new_pos[hair & (new_pos[:, 1] > ycap)].mean(0)
+    centre_disp = (HEAD_SCALE - 1) * (centre - pivot)
+    u = np.clip((ycap - new_pos[:, 1]) / 0.25, 0.0, 1.0)[:, None]
+    hair_disp = (1 - u) * cap_disp + u * centre_disp
+    disp[hair] = hair_disp[hair]
+    new_pos = new_pos + disp
+    wh = np.where(hair, 1.0, wh)  # face-shape offsets: none on hair
+    factor = 1 - wh + wh * HEAD_SCALE
+    print(f"head scaled by {HEAD_SCALE} about {np.round(pivot, 3).tolist()}: mouth {np.round(mouth, 3).tolist()} -> {np.round(new_pos[a_verts].mean(0), 3).tolist()} ({(wh > 0.01).sum()} vertices)")
+for name, parts in morph_data:
+    lines.append(f"morph {name} " + " ".join(f"{k} {dg[0] * factor[k]:.5f} {dg[1] * factor[k]:.5f} {dg[2] * factor[k]:.5f}" for k, dg in parts))
+lines.append("rigid " + " ".join(str(k) for k in rigid))
+open(dst[: -len(".glb")] + ".morph", "w").write("\n".join(lines) + "\n")
 
 
 # Every attribute and the full index buffer (the converter's winding) as new views.

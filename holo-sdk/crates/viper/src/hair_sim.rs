@@ -99,7 +99,7 @@ fn smooth(t: f32) -> f32 {
 }
 
 /// Least-squares affine map `y = A * [x, 1]` (3x4) from point pairs.
-fn fit_affine(xs: &[V3], ys: &[V3]) -> Option<[[f32; 4]; 3]> {
+pub(crate) fn fit_affine(xs: &[V3], ys: &[V3]) -> Option<[[f32; 4]; 3]> {
     let mut m = [[0f64; 4]; 4];
     let mut r = [[0f64; 4]; 3];
     for (x, y) in xs.iter().zip(ys) {
@@ -141,7 +141,7 @@ fn fit_affine(xs: &[V3], ys: &[V3]) -> Option<[[f32; 4]; 3]> {
     }
     Some(out)
 }
-fn apply_affine(a: &[[f32; 4]; 3], x: V3) -> V3 {
+pub(crate) fn apply_affine(a: &[[f32; 4]; 3], x: V3) -> V3 {
     let f = |r: &[f32; 4]| r[0] * x[0] + r[1] * x[1] + r[2] * x[2] + r[3];
     [f(&a[0]), f(&a[1]), f(&a[2])]
 }
