@@ -191,6 +191,8 @@ pub struct HairSim {
     live: bool,
     frames: u32,
     pushes: u32,
+    /// Bone survey (diagnostic): first local rotation and the largest turn away from it per bone.
+    survey: Vec<Option<([f32; 4], f32)>>,
 }
 
 /// Hair keeps this far outside a body capsule.
@@ -284,7 +286,7 @@ impl HairSim {
             "hair physics: {} chains, {} vertices, glb fit error {:.1} mm, head bone {head_id:#x}",
             chains.len(), verts.len(), worst * 1000.0
         );
-        Some(Self { chains, verts, origin, scale, head_id, skel: 0, head_idx: 0, head_bind: ([0.0, 0.0, 0.0, 1.0], [0.0; 3]), caps: Vec::new(), bind_pos: Vec::new(), live: false, frames: 0, pushes: 0 })
+        Some(Self { chains, verts, origin, scale, head_id, skel: 0, head_idx: 0, head_bind: ([0.0, 0.0, 0.0, 1.0], [0.0; 3]), caps: Vec::new(), bind_pos: Vec::new(), live: false, frames: 0, pushes: 0, survey: Vec::new() })
     }
 
     /// Reads the skeleton's bind pose: the head bone and the body capsules (each capsule's radius
@@ -495,7 +497,52 @@ impl HairSim {
                 .fold(0.0, f32::max);
             crate::log!("hair physics: frame {}, largest tip swing {:.3} m, body pushes {}", self.frames, sway, self.pushes);
         }
+        self.survey_bones(skel);
     }
+
+    /// Watches every bone's local rotation and logs, once, each bone's parent, bind position and
+    /// how far it turned (to find bones the game moves on its own: hair, cloth, jiggle).
+    fn survey_bones(&mut self, skel: usize) {
+        if self.frames > 1500 || !crate::debug::enabled() {
+            return;
+        }
+        let Some(view) = (unsafe { crate::facial::SkeletonBufferView::from_skeleton(skel) }) else {
+            if self.frames == 1500 {
+                crate::log!("bone survey: no skeleton view");
+            }
+            return;
+        };
+        let n = view.total_bones();
+        if self.survey.len() != n {
+            self.survey = vec![None; n];
+        }
+        for i in 0..n {
+            let Some(l) = view.bone_to_slot(i).and_then(|s| view.read_local(s)) else { continue };
+            let q = l.rot;
+            match &mut self.survey[i] {
+                None => self.survey[i] = Some((q, 0.0)),
+                Some((q0, m)) => {
+                    let d = (q[0] * q0[0] + q[1] * q0[1] + q[2] * q0[2] + q[3] * q0[3]).abs().min(1.0);
+                    *m = m.max(2.0 * d.acos().to_degrees());
+                }
+            }
+        }
+        if self.frames == 1500 {
+            let parents = crate::bone_rig::skeleton_parents(skel);
+            let mut line = alloc::string::String::new();
+            for i in 0..n {
+                let p = self.bind_pos.get(i).copied().flatten().unwrap_or([f32::NAN; 3]);
+                let par = parents.get(i).copied().flatten().map_or(-1, |x| x as i64);
+                let m = self.survey[i].map_or(-1.0, |e| e.1);
+                line.push_str(&alloc::format!(" {i}:{par}:{:.2},{:.2},{:.2}:{:.1}", p[0], p[1], p[2], m));
+                if i % 24 == 23 || i + 1 == n {
+                    crate::log!("bone survey ({n} bones, head {}):{line}", self.head_idx);
+                    line.clear();
+                }
+            }
+        }
+    }
+
 }
 
 fn seg_dist(p: V3, a: V3, b: V3) -> f32 {
