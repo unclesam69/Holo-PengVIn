@@ -2279,6 +2279,14 @@ pub fn register(m: &mut Mod) {
         g.notify(&TR.t(if on { "notify.on" } else { "notify.off" }))
     });
 
+    // Passes the story mission in progress through the game's own mission-pass handler (bind it
+    // under [keys], e.g. `skip_mission = "F6"`).
+    m.unbound_action("skip_mission", |g| match g.skip_mission() {
+        Ok(true) => g.notify("Mission skipped: passing it now"),
+        Ok(false) => g.notify("No story mission in progress to skip"),
+        Err(e) => g.notify(&alloc::format!("Mission skip unavailable: {e:?}")),
+    });
+
     let st = shared.clone();
     m.unbound_action("photo", move |g| {
         st.borrow_mut().photo.start_now(g);
