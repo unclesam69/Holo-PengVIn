@@ -7,6 +7,9 @@ after it is the port.
 
 State as of 2026-12-20.
 
+For how the game and PengVIn work, where everything is, and how to test, see the technical
+handoff: [HANDOFF.md](HANDOFF.md).
+
 ---
 
 ## 1. What changed compared to the GitHub release
