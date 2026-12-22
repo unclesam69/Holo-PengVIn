@@ -2,7 +2,7 @@
 //! mask, ...) that records which fragTypes are drawn (each tick the mod looks at them and adopts
 //! a vehicle's high-detail fragment, which streams in and out with the camera).
 
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 const RVA: u32 = 0x04E5_1210;
 const PROLOGUE: [u8; 19] = [
@@ -12,8 +12,13 @@ const PROLOGUE: [u8; 19] = [
 static TRAMP: AtomicUsize = AtomicUsize::new(0);
 /// The draw handler to watch (0: record every call's handler too).
 pub static WATCH: AtomicUsize = AtomicUsize::new(0);
-/// Recorded (handler, fragType, mask) triples.
-pub static SEEN: [[AtomicUsize; 3]; 64] = [const { [const { AtomicUsize::new(0) }; 3] }; 64];
+/// Recorded (handler, fragType, mask) triples, found by the fragType's hash. A street has hundreds
+/// of fragments: a short list filled with whatever was drawn first, and whether the cart was among
+/// them was down to when in the frame the mod looked.
+const SLOTS: usize = 2048;
+static SEEN: [[AtomicUsize; 3]; SLOTS] = [const { [const { AtomicUsize::new(0) }; 3] }; SLOTS];
+/// Draws that found no slot.
+pub static DROPPED: AtomicUsize = AtomicUsize::new(0);
 pub static CALLS: AtomicUsize = AtomicUsize::new(0);
 
 type Orig = unsafe extern "win64" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
@@ -24,17 +29,25 @@ unsafe extern "win64" fn spy(a: usize, h: usize, ft: usize, mask: usize, e: usiz
     }
     let w = WATCH.load(Relaxed);
     if w == 0 || w == h {
-        for slot in &SEEN {
-            let cur = slot[1].load(Relaxed);
-            if cur == ft {
+        let first = (ft >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53;
+        let mut kept = ft == 0;
+        for i in 0..16 {
+            let slot = &SEEN[(first + i) % SLOTS];
+            // (Several threads draw: the first to claim the slot fills it.)
+            match slot[1].compare_exchange(0, ft, Relaxed, Relaxed) {
+                Ok(_) => {
+                    slot[2].store(mask, Relaxed);
+                    slot[0].store(h, Release);
+                    kept = true;
+                }
+                Err(cur) => kept |= cur == ft,
+            }
+            if kept {
                 break;
             }
-            if cur == 0 {
-                slot[0].store(h, Relaxed);
-                slot[2].store(mask, Relaxed);
-                slot[1].store(ft, Relaxed);
-                break;
-            }
+        }
+        if !kept {
+            DROPPED.fetch_add(1, Relaxed);
         }
     }
     let t: Orig = unsafe { core::mem::transmute(TRAMP.load(Relaxed)) };
@@ -61,12 +74,13 @@ pub fn uninstall() {
 pub fn take() -> alloc::vec::Vec<(usize, usize, usize)> {
     let mut v = alloc::vec::Vec::new();
     for s in &SEEN {
-        let ft = s[1].load(Relaxed);
-        if ft != 0 {
-            v.push((s[0].load(Relaxed), ft, s[2].load(Relaxed)));
+        // (No handler yet: a draw is just filling it in, so it is left for next time.)
+        let h = s[0].load(Acquire);
+        if h != 0 {
+            v.push((h, s[1].load(Relaxed), s[2].load(Relaxed)));
+            s[0].store(0, Relaxed);
+            s[1].store(0, Release);
         }
-        s[1].store(0, Relaxed);
-        s[0].store(0, Relaxed);
     }
     v
 }

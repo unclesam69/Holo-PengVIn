@@ -46,6 +46,9 @@ use viper::{Blip, BlipType, Error, Game, Key, Mod, Model, Ped, Result, ScriptHan
 mod activity;
 mod body_shape;
 mod draw_spy;
+mod pair_guard;
+mod driver;
+mod gaits;
 mod hair;
 mod horse_cart;
 #[allow(dead_code)]
@@ -440,7 +443,9 @@ struct VehicleTest {
     timer: f32,
     lazer_models: Vec<u64>,
     /// FragTypes the fragment draw hook saw this tick (the horse cart reads them too).
-    pub seen_frag_types: Vec<usize>,
+    /// What the draw hook recorded since the last tick: (handler, fragType, mask). The cart reads it
+    /// too, and taking it empties the hook's list.
+    pub seen_draws: Vec<(usize, usize, usize)>,
     swaps: Vec<viper::native_vehicle::VehicleMeshSwap>,
     installed_on: Option<usize>,
     /// The player's outfit before the first `strip_item` (for `restore_outfit`).
@@ -531,6 +536,8 @@ struct FrontendState {
     play_as_redressed: bool,
     /// Install tries left over after the outfit wasn't ready, and when to try next.
     native_swap_retries: u32,
+    /// Refused installs in a row because the character's outfit has no fitting parts.
+    outfit_refusals: u32,
     native_swap_retry_at: u64,
     /// Frames the character has been drawn invisible before an install, and frames left until
     /// it's shown again after one.
@@ -897,7 +904,7 @@ impl FrontendState {
         // skeleton is the vehicle's (they stream in near the camera and out again).
         v.prune_dead();
         let seen = draw_spy::take();
-        v.seen_frag_types = seen.iter().map(|x| x.1).collect();
+        v.seen_draws = seen.clone();
         let mut hd_alt: Vec<usize> = Vec::new();
         if let (Some(asset), true) = (v.asset.as_ref(), v.base_bones > 0) {
             for (_, ft, _) in seen {
@@ -1798,6 +1805,7 @@ impl FrontendState {
                 );
                 self.render_status = RenderStatus::InGame;
                 self.native_swap_retries = 0;
+                self.outfit_refusals = 0;
                 self.native_swap = Some(swap);
                 self.native_swap_key = Some((ped_ptr, glb_path));
                 true
@@ -1806,20 +1814,33 @@ impl FrontendState {
                 let _ = me.reset_alpha();
                 self.install_hold = 0;
                 let note = viper::native_mesh::last_install_note();
-                let why = if note.is_empty() { String::from("the in-game mesh swap was refused") } else { note };
+                let unexplained = note.is_empty();
+                let why = if unexplained { String::from("the in-game mesh swap was refused") } else { note };
+                // Something was not in place yet: usually it is on the next try.
+                if unexplained && self.native_swap_retries < 5 {
+                    self.native_swap_retries += 1;
+                    self.native_swap_retry_at = viper_rt::sys::now_ms() + 3000;
+                    viper::log!("model-replacement: the mesh was refused; trying again ({}/5)", self.native_swap_retries);
+                    return false;
+                }
                 // Right after a save loads or an outfit change the parts may not be in yet:
                 // try again for a while before settling on the overlay.
                 if why.contains("no skinned outfit part") && self.native_swap_retries < 20 {
-                    // A save may finish equipping Lucia after the initial redress.
-                    // Re-run the normal outfit step once, after the retry delay.
-                    if self.native_swap_retries == 0 && why.contains("pair for private Holo") {
-                        self.play_as_redressed = false;
+                    // A save may finish equipping Lucia after the initial redress. Re-run the normal
+                    // outfit step after the retry delay: at the first refusal over the outfit itself
+                    // (earlier ones may have been about a character still loading) and now and then after.
+                    if why.contains("pair for private Holo") {
+                        if self.outfit_refusals % 4 == 0 {
+                            self.play_as_redressed = false;
+                        }
+                        self.outfit_refusals += 1;
                     }
                     self.native_swap_retries += 1;
                     self.native_swap_retry_at = viper_rt::sys::now_ms() + 3000;
                     viper::log!("model-replacement: outfit parts not ready; trying again ({}/20)", self.native_swap_retries);
                     return false;
                 }
+                self.outfit_refusals = 0;
                 self.note_overlay(g, &glb_path, &why);
                 self.native_swap_failed_ped = Some(ped_ptr);
                 false
@@ -2049,6 +2070,7 @@ pub fn register(m: &mut Mod) {
         play_as_dress: None,
         play_as_redressed: false,
         native_swap_retries: 0,
+        outfit_refusals: 0,
         native_swap_retry_at: 0,
         install_hold: 0,
         follow_hold: 0,
@@ -2233,8 +2255,8 @@ pub fn register(m: &mut Mod) {
             }
             s.tick_facial(g, dt);
             s.tick_body(g, dt);
-            let seen = core::mem::take(&mut s.veh.seen_frag_types);
-            s.cart.tick(g, dt, &seen);
+            let seen = core::mem::take(&mut s.veh.seen_draws);
+            s.cart.tick(g, dt, seen);
             s.tick_debug_camera(g);
             if s.debug_cam_mode == 0 {
                 s.photo.tick(g, dt);
@@ -2247,6 +2269,8 @@ pub fn register(m: &mut Mod) {
     let st = shared.clone();
     m.on_unload(move |g| {
         draw_spy::uninstall();
+        pair_guard::uninstall();
+        driver::uninstall();
         let mut s = st.borrow_mut();
         s.restore_entity_swaps(g);
         s.npcs.restore(g);

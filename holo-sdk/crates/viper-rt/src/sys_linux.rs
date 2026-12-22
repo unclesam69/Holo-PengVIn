@@ -508,8 +508,51 @@ fn read_maps() -> Vec<(usize, usize, u32)> {
     spans
 }
 
-/// The region `addr` lies in. Mappings are cached for up to 250 ms; an address the cache does not
-/// hold reads them again once.
+/// Reads the mappings again and keeps them, unless another thread is at it.
+fn refresh_maps(stamp: u32) -> bool {
+    if MAPS_BUSY.swap(true, Ordering::Acquire) {
+        return false;
+    }
+    let at_ms = now_ms();
+    let spans = read_maps();
+    *MAPS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Maps { stamp, at_ms, spans });
+    MAPS_BUSY.store(false, Ordering::Release);
+    true
+}
+
+/// Background reads under way, and whether new ones may start.
+static MAPS_THREADS: AtomicU32 = AtomicU32::new(0);
+static MAPS_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Refreshes the mappings on a thread of their own: the game has so many that reading them takes a
+/// frame's time.
+fn refresh_maps_behind(stamp: u32) {
+    if MAPS_STOP.load(Ordering::Acquire) || MAPS_THREADS.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("holo-maps".into()).spawn(move || {
+        refresh_maps(stamp);
+        MAPS_THREADS.store(0, Ordering::Release);
+    });
+    if started.is_err() {
+        MAPS_THREADS.store(0, Ordering::Release);
+    }
+}
+
+/// Starts no more background reads and waits for the one under way, before the library may go.
+pub fn stop_maps() {
+    MAPS_STOP.store(true, Ordering::Release);
+    for _ in 0..500 {
+        if MAPS_THREADS.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// The region `addr` lies in. Mappings are cached; after 250 ms they are read again in the
+/// background, and until that is done (some tens of ms) the ones at hand answer. An address the
+/// cache does not hold reads them at once.
 pub fn query(addr: usize) -> Option<Region> {
     let find = |spans: &[(usize, usize, u32)]| {
         let i = spans.partition_point(|s| s.1 <= addr);
@@ -520,23 +563,28 @@ pub fn query(addr: usize) -> Option<Region> {
     {
         let g = MAPS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(m) = g.as_ref() {
-            if m.stamp == stamp && now.saturating_sub(m.at_ms) < 250 {
+            let age = now.saturating_sub(m.at_ms);
+            // (Older than a second nothing has asked for a while: not worth trusting.)
+            if m.stamp == stamp && age < 1000 {
                 if let Some(r) = find(&m.spans) {
+                    if age >= 250 {
+                        refresh_maps_behind(stamp);
+                    }
                     return Some(r);
                 }
             }
         }
     }
-    if MAPS_BUSY.swap(true, Ordering::Acquire) {
-        // Another thread is reading the maps: answer from whatever is cached.
-        let g = MAPS.lock().unwrap_or_else(|e| e.into_inner());
-        return g.as_ref().and_then(|m| find(&m.spans));
+    // Another thread may be reading them, perhaps from before a change this caller made: wait for it
+    // and read again.
+    for _ in 0..200 {
+        if refresh_maps(stamp) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let spans = read_maps();
-    let r = find(&spans);
-    *MAPS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Maps { stamp, at_ms: now, spans });
-    MAPS_BUSY.store(false, Ordering::Release);
-    r
+    let g = MAPS.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().and_then(|m| find(&m.spans))
 }
 
 /// Drops the cached mappings, after a protection change or a new mapping.

@@ -15,6 +15,8 @@ static VTABLES: [[AtomicUsize; 2]; 8] = [const { [const { AtomicUsize::new(0) };
 type Dtor = unsafe extern "win64" fn(usize, usize, usize, usize) -> usize;
 
 unsafe extern "win64" fn dtor_hook(this: usize, flags: usize, a3: usize, a4: usize) -> usize {
+    // SAFETY: the drawable's destructor, before the original.
+    unsafe { viper::native_vehicle::drawable_going(this) };
     for g in &GUARD {
         if g[0].load(Relaxed) == this {
             let orig = g[1].load(Relaxed);
@@ -55,8 +57,31 @@ fn protect_write(_addr: usize, _val: usize) -> bool {
     false
 }
 
+/// Wraps the destructor of `drw`'s vtable (once), and has `drw` reported by
+/// [`viper::native_vehicle::take_destroyed`]. A mesh swapped into it is taken out before it goes.
+pub fn watch(drw: usize) -> bool {
+    let ok = wrap(drw);
+    if ok {
+        viper::native_vehicle::watch_drawable(drw);
+    }
+    ok
+}
+
 /// Wraps the destructor of `drw`'s vtable (once) and records `orig_sg` to restore on destruction.
 pub fn guard(drw: usize, orig_sg: usize) -> bool {
+    if !wrap(drw) {
+        return false;
+    }
+    if GUARD.iter().any(|g| g[0].load(Relaxed) == drw) {
+        return true;
+    }
+    let Some(slot) = GUARD.iter().find(|g| g[0].load(Relaxed) == 0) else { return false };
+    slot[1].store(orig_sg, Relaxed);
+    slot[0].store(drw, Relaxed);
+    true
+}
+
+fn wrap(drw: usize) -> bool {
     if !viper::native_vehicle::is_readable(drw, 0x18) {
         return false;
     }
@@ -75,12 +100,6 @@ pub fn guard(drw: usize, orig_sg: usize) -> bool {
         }
         viper::dlog!("model-replacement: drawable destructor guarded (vtable {vt:#x})");
     }
-    if GUARD.iter().any(|g| g[0].load(Relaxed) == drw) {
-        return true;
-    }
-    let Some(slot) = GUARD.iter().find(|g| g[0].load(Relaxed) == 0) else { return false };
-    slot[1].store(orig_sg, Relaxed);
-    slot[0].store(drw, Relaxed);
     true
 }
 

@@ -111,6 +111,19 @@ pub fn bind_object_rotations(skel: usize) -> Vec<Option<[f32; 4]>> {
     (0..total).map(|i| go(&view, i, &mut memo, 0).map(|t| t.rot)).collect()
 }
 
+/// The current pose of `bones` (indices) in object space: position and unit quaternion.
+pub fn posed_objects(skel: usize, bones: &[usize]) -> Option<Vec<([f32; 3], [f32; 4])>> {
+    // SAFETY: `from_skeleton` checks the structures it reads.
+    let view = unsafe { SkeletonBufferView::from_skeleton(skel) }?;
+    bones
+        .iter()
+        .map(|&b| {
+            let t = view.read_object(view.bone_to_slot(b)?)?;
+            Some(([t.trans[0], t.trans[1], t.trans[2]], t.rot))
+        })
+        .collect()
+}
+
 /// Parent index of each bone of `skel` (`None` for roots).
 pub fn skeleton_parents(skel: usize) -> Vec<Option<usize>> {
     let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else {

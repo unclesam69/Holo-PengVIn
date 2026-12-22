@@ -452,8 +452,9 @@ impl<'r> Game<'r> {
 
     /// Finishes unloading a movie over the next hook calls.
     /// Dresses a ped this mod spawned in `model`'s default outfit once it has streamed in.
-    pub(crate) fn defer_dress(&self, ptr: usize, slot: u32, model: Model) {
-        if let Ok(o) = crate::appearance::ModelOutfit::default_for(self, model) {
+    pub(crate) fn defer_dress(&self, ptr: usize, slot: u32, model: Model, look: Option<u32>) {
+        let own = look.and_then(|h| crate::appearance::ModelOutfit::asset_for(self, model, h).ok());
+        if let Some(o) = own.or_else(|| crate::appearance::ModelOutfit::default_for(self, model).ok()) {
             self.state.borrow_mut().dressing.push(crate::appearance::PendingDress { ptr, slot, outfit: o, started: self.now });
         }
     }

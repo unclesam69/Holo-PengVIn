@@ -405,6 +405,11 @@ impl NativeMod for HoloMod {
         }
         let natives = self.host.natives();
         for c in calls {
+            if c.hash == crate::horse_cart::SET_VELOCITY {
+                // SAFETY: on the script thread (this is the mod's tick).
+                unsafe { crate::horse_cart::set_velocity(&c.args) };
+                continue;
+            }
             // SAFETY: on the script thread (this is the mod's tick); the argument cells follow
             // each native's signature, as written where the call was queued.
             let ok = unsafe { natives.call_void(c.hash, &c.args) };
@@ -416,6 +421,7 @@ impl NativeMod for HoloMod {
 
     fn shutdown(&self) {
         RUNNING.store(false, Ordering::Relaxed);
+        viper_rt::sys::stop_maps();
         // SAFETY: clears the provider set in `register`.
         unsafe { self.host.gpu_ext().set_external_overlay(None, 0) };
         self.host.log(LogLevel::Info, "Holo Player Skin stopped");

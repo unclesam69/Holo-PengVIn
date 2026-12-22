@@ -3,6 +3,7 @@
 GLB for the vehicle mesh swap.
 
     python3 tools/rdr2_vehicle_glb.py IN.glb OUT.glb [--drop splinters,fragwood] [--blur 6] [--atlas] [--low-seat]
+        [--harness HARNESS.glb BODY.glb]
 
 - Axes: openRAGE keeps RDR2's own (X right, Y forward, Z up); the output is plain glTF (Y up,
   facing +Z), which the mod's loader turns into vehicle space.
@@ -11,6 +12,8 @@ GLB for the vehicle mesh swap.
 - Materials whose name contains one of `--drop` are left out (RDR2's broken-wagon pieces).
 - With --atlas the cart uses embedded textures, an articulated yoke and four animated wheels.
 - For Cart06 on a caddy, --atlas --low-seat lowers the bench into the driver's reach.
+- --harness (with --atlas) adds RDR2's draft harness as group 249, skinned to the horse. BODY is the
+  body of GTA VI's horse (the same shape as RDR2's), whose weights the straps take.
 - Otherwise each vertex gets the colour of its material's base texture around its UV (box-blurred by
   `--blur` pixels, so a vertex doesn't pick up one dark grain line), as COLOR_0.
 """
@@ -129,6 +132,132 @@ def fit_footwell(pos, col, uv, nrm, idx):
         idx.extend(copies[i] for i in original if i in copies)
 
 
+# Where RDR2 stands the horse: draft_animal_attach_lr in cart06's skeleton, its hooves (1 m below
+# the horse's origin) on the ground the wheels touch.
+HITCH = (0.0, 3.88, -0.08)
+# The reins in the horse's bind pose (left side): the bit's ring, the collar's ring, and about where
+# the driver's hands are. Rings along a rein, and the one at the collar.
+REIN_BIT, REIN_RING, REIN_HAND = (0.075, -1.375, 0.645), (0.15, -0.545, 0.80), (0.08, 2.3, 1.0)
+REIN_RINGS, REIN_BEND = 25, 8
+# The harness follows the trunk and the head, never the swinging legs.
+TRUNK = ["SKEL_Pelvis", "SKEL_Spine0", "SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_Neck0", "SKEL_Neck1",
+         "SKEL_Neck2", "SKEL_Neck3", "SKEL_Neck4", "SKEL_Neck5", "SKEL_Head"]
+
+
+def lift_harness(P, body, clear=0.014):
+    """Lifts the harness off the horse's skin: RDR2's horse is a little slimmer than this one, so the
+    straps on the back lie in its coat. Every point moves out by the most any neighbour needs, so
+    straps keep their thickness."""
+    import numpy as np
+    j, b, bin0 = read_glb(body)
+    p = j["meshes"][0]["primitives"][0]
+    V, N, I = (np.array(accessor(j, b, bin0, i), dtype=np.float32) for i in (p["attributes"]["POSITION"], p["attributes"]["NORMAL"], p["indices"]))
+    tri = I.astype(np.int64).reshape(-1, 3)
+    r = np.random.default_rng(1).dirichlet((1, 1, 1), 16).astype(np.float32)
+    S, SN = (np.einsum("sk,tkd->std", r, a[tri]).reshape(-1, 3) for a in (V, N))
+    SN /= np.linalg.norm(SN, axis=1, keepdims=True) + 1e-9
+    Q = np.array(P, dtype=np.float32)
+    on = np.flatnonzero(Q[:, 1] >= -1.03)  # not the bridle
+    out = np.zeros((len(on), 3), np.float32)
+    need = np.zeros(len(on), np.float32)
+    for k in range(0, len(on), 256):
+        q = Q[on[k:k + 256]]
+        d = (q * q).sum(1)[:, None] + (S * S).sum(1)[None] - 2 * q @ S.T
+        n = d.argmin(1)
+        depth = ((q - S[n]) * SN[n]).sum(1)
+        out[k:k + 256] = SN[n]
+        need[k:k + 256] = np.where(depth > -0.04, np.clip(clear - depth, 0, 0.03), 0)
+    A = Q[on]
+    for reduce in (np.max, np.mean):
+        new = need.copy()
+        for k in range(len(on)):
+            near = ((A - A[k]) ** 2).sum(1) < 0.03 ** 2
+            new[k] = reduce(need[near])
+        need = new
+    Q[on] += out * need[:, None]
+    print(f"harness lifted {need.mean() * 1000:.0f} mm on average, {need.max() * 1000:.0f} mm at most")
+    return [tuple(float(c) for c in v) for v in Q]
+
+
+def read_harness(path, body):
+    """The harness in the horse's bind pose (facing -Y): positions, normals, uvs, indices, image, and
+    per vertex four (TRUNK index, weight) pairs."""
+    j, b, bin0 = read_glb(path)
+    p = j["meshes"][0]["primitives"][0]
+    P, N, T, I = (accessor(j, b, bin0, i) for i in (*(p["attributes"][k] for k in ("POSITION", "NORMAL", "TEXCOORD_0")), p["indices"]))
+    bv = j["bufferViews"][j["images"][0]["bufferView"]]
+    o = bin0 + bv.get("byteOffset", 0)
+    img = Image.open(io.BytesIO(b[o:o + bv["byteLength"]])).convert("RGB")
+
+    P = lift_harness(P, body)
+    # The horse's body: every bone stands for the trunk bone it hangs from.
+    j, b, bin0 = read_glb(body)
+    parent = {c: i for i, nd in enumerate(j["nodes"]) for c in nd.get("children", [])}
+    def trunk(n):
+        while n is not None and j["nodes"][n].get("name") not in TRUNK:
+            n = parent.get(n)
+        return TRUNK.index(j["nodes"][n]["name"]) if n is not None else 0
+    slots = [trunk(n) for n in j["skins"][0]["joints"]]
+    p = j["meshes"][0]["primitives"][0]["attributes"]
+    BP, BJ, BW = (accessor(j, b, bin0, p[k]) for k in ("POSITION", "JOINTS_0", "WEIGHTS_0"))
+
+    def body_weights(v):
+        # The eight nearest skin points, the nearest counting most.
+        near = sorted((sum((a - c) ** 2 for a, c in zip(v, q)), i) for i, q in enumerate(BP))[:8]
+        out = {}
+        for d, i in near:
+            total = sum(BW[i]) or 1
+            for s, w in zip(BJ[i], BW[i]):
+                if w:
+                    out[slots[s]] = out.get(slots[s], 0) + w / total / (d + 0.0004)
+        return out
+
+    def four(w):
+        top = sorted(w.items(), key=lambda kv: -kv[1])[:4]
+        total = sum(v for _, v in top)
+        return ([(k, v / total) for k, v in top] + [(0, 0.0)] * 4)[:4]
+
+    # Separate pieces: buckles, straps, the collar. UV seams are welded for this only.
+    up = list(range(len(P)))
+    def root(i):
+        while up[i] != i:
+            up[i] = up[up[i]]
+            i = up[i]
+        return i
+    seen = {}
+    for i, v in enumerate(P):
+        up[root(i)] = root(seen.setdefault(tuple(round(c, 4) for c in v), i))
+    for k in range(0, len(I), 3):
+        up[root(I[k + 1])] = up[root(I[k + 2])] = root(I[k])
+    parts = {}
+    for i in range(len(P)):
+        parts.setdefault(root(i), []).append(i)
+    skin = [None] * len(P)
+    collar = {}
+    rigid = []
+    cache = {}
+    for part in parts.values():
+        xs, ys, zs = zip(*(P[i] for i in part))
+        if min(ys) < -1.03:
+            for i in part:  # the bridle
+                skin[i] = [(TRUNK.index("SKEL_Head"), 1.0)] + [(0, 0.0)] * 3
+        elif max(ys) < -0.42 and min(zs) > 0.08:
+            rigid.append(part)  # the collar and hames move as one
+        for i in part:
+            if skin[i] is None:
+                key = tuple(round(c, 2) for c in P[i])
+                w = cache.get(key) or cache.setdefault(key, body_weights(key))
+                skin[i] = four(w)
+                if rigid and part is rigid[-1]:
+                    for k, v in skin[i]:
+                        collar[k] = collar.get(k, 0) + v
+    for part in rigid:
+        for i in part:
+            skin[i] = four(collar)
+    print("collar follows", ", ".join(f"{TRUNK[k]} {v:.2f}" for k, v in four(collar)))
+    return P, N, T, I, img, skin
+
+
 def main():
     args = sys.argv[1:]
     src, dst = args[0], args[1]
@@ -146,6 +275,13 @@ def main():
     low = "--low-seat" in args
     if low and not atlas:
         raise SystemExit("--low-seat requires --atlas")
+    harness = None
+    if "--harness" in args:
+        if not atlas or low:
+            raise SystemExit("--harness requires --atlas and the full height")
+        k = args.index("--harness")
+        harness = read_harness(args[k + 1], args[k + 2])
+        atlas = Image.new("RGB", (2048, 2048))
     placements, images, uv = {}, {}, []
     if atlas:
         blur = 0
@@ -172,6 +308,9 @@ def main():
                     continue
                 coords = accessor(j, b, bin0, prim["attributes"]["TEXCOORD_0"])
                 ranges.setdefault(mi, []).extend(coords)
+        if harness:
+            images["harness"] = harness[4]
+            ranges["harness"] = harness[2]
         # Pack tallest materials first, choosing the lowest available skyline.
         heights = [0] * atlas.width
         for mi, coords in sorted(ranges.items(), key=lambda pair: -max(v for u, v in pair[1])):
@@ -274,6 +413,45 @@ def main():
 
     if low:
         fit_footwell(pos, col, uv, nrm, idx)
+    skin = []
+    if harness:
+        P, N, T, I, img, weights = harness
+        skin = [[(0, 0.0)] * 4] * len(pos) + weights
+        base = len(pos)
+        (w, h), (dx, dy) = img.size, placements["harness"]
+        for (x, y, z), (nx, ny, nz), (u, v) in zip(P, N, T):
+            # The horse's bind pose faces -Y: turn it round, stand it at the hitch, then to glTF.
+            pos.append((x - HITCH[0], z + HITCH[2], HITCH[1] - y))
+            nrm.append((nx, nz, -ny))
+            uv.append(((dx + u * w) / atlas.width, (dy + v * h) / atlas.height))
+            col.append((255, 255, 255, 249))
+        idx.extend(base + i for i in I)
+        stats["harness"] = len(P)
+        # The reins, group 248: left then right, each REIN_RINGS rings of four corners. The mod lays
+        # them from the bit through the collar's ring to the driver's hands every frame; at rest
+        # they are straight.
+        for side in (1, -1):
+            start = len(pos)
+            (bx, by, bz), (cx, cy, cz), (hx, hy, hz) = REIN_BIT, REIN_RING, REIN_HAND
+            for k in range(REIN_RINGS):
+                if k < REIN_BEND:
+                    t = k / REIN_BEND
+                    p = (bx + (cx - bx) * t, by + (cy - by) * t, bz + (cz - bz) * t)
+                else:
+                    t = (k - REIN_BEND) / (REIN_RINGS - 1 - REIN_BEND)
+                    p = (cx + (hx - cx) * t, cy + (hy - cy) * t, cz + (hz - cz) * t)
+                for a, c in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                    x, y, z = side * p[0] + a * 0.004, p[1], p[2] + c * 0.010
+                    pos.append((x - HITCH[0], z + HITCH[2], HITCH[1] - y))
+                    nrm.append((a * 0.707, c * 0.707, 0.0))
+                    uv.append(((dx + 0.06 * w) / atlas.width, (dy + 0.69 * h) / atlas.height))
+                    col.append((255, 255, 255, 248))
+            for k in range(REIN_RINGS - 1):
+                for c in range(4):
+                    a, b2 = start + 4 * k + c, start + 4 * k + (c + 1) % 4
+                    idx.extend((a, b2, a + 4, b2, b2 + 4, a + 4))
+            skin += [[(0, 0.0)] * 4] * (4 * REIN_RINGS)
+        stats["reins"] = 8 * REIN_RINGS
 
     # Bounds in RDR2 axes for the report (x right, y forward, z up).
     xs = [-p[0] for p in pos]
@@ -333,10 +511,25 @@ def main():
         gj["accessors"].append({"bufferView": 4, "componentType": 5126, "count": len(uv), "type": "VEC2"})
         gj["images"] = [{"bufferView": 5, "mimeType": "image/png"}]
         gj["textures"] = [{"source": 0}]
-        gj["materials"] = [{"name": "CartAtlasV3" if low else "CartAtlasV2", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
+        gj["materials"] = [{"name": "CartAtlasV4" if harness else "CartAtlasV3" if low else "CartAtlasV2", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
         prim = gj["meshes"][0]["primitives"][0]
         prim["attributes"]["TEXCOORD_0"] = 4
         prim["material"] = 0
+        if skin:
+            jb = add(b"".join(struct.pack("<4H", *(k for k, _ in v)) for v in skin))
+            wb = add(b"".join(struct.pack("<4f", *(w for _, w in v)) for v in skin))
+            gj["buffers"][0]["byteLength"] = len(blob)
+            gj["bufferViews"].extend({"buffer": 0, "byteOffset": o, "byteLength": n, "target": 34962} for o, n in (jb, wb))
+            gj["accessors"].extend([
+                {"bufferView": 6, "componentType": 5123, "count": len(skin), "type": "VEC4"},
+                {"bufferView": 7, "componentType": 5126, "count": len(skin), "type": "VEC4"},
+            ])
+            prim["attributes"].update(JOINTS_0=5, WEIGHTS_0=6)
+            # Names only: the mod reads the bones' rest pose from the live horse.
+            gj["nodes"].extend({"name": n} for n in TRUNK)
+            gj["nodes"][0]["skin"] = 0
+            gj["skins"] = [{"joints": list(range(1, len(TRUNK) + 1))}]
+            gj["scenes"][0]["nodes"] = list(range(len(TRUNK) + 1))
     js = json.dumps(gj, separators=(",", ":")).encode()
     while len(js) % 4:
         js += b" "

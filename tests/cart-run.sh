@@ -8,6 +8,18 @@ log=~/.local/share/PengVIn/mods/.pengvin/logs/holo-player-skin.log
 cp "$toml" "$out/toml.orig"
 trap 'cp "$out/toml.orig" "$toml"' EXIT
 sed -e '/^cart_autospawn/d' -e '/^cart_test_road/d' -e "s/^cart_model = .*/&\ncart_autospawn = ${AUTOSPAWN:-45}\ncart_test_road = true/" "$out/toml.orig" > "$toml"
+# EXTRA: more settings for [mod], one per line; they replace the ones already there.
+if [ -n "${EXTRA:-}" ]; then
+  python3 - "$toml" "$EXTRA" <<'PY'
+import sys
+path, extra = sys.argv[1:]
+add = [l for l in extra.splitlines() if l.strip()]
+keys = {l.split("=")[0].strip() for l in add}
+lines = [l for l in open(path).read().splitlines() if l.split("=")[0].strip() not in keys]
+at = lines.index("[mod]") + 1
+open(path, "w").write("\n".join(lines[:at] + add + lines[at:]) + "\n")
+PY
+fi
 [ -f "$log" ] && mv "$log" "$log.prev"
 echo "== start $(date +%T)"
 timeout -s TERM ${LIMIT:-240} ~/.local/share/PengVIn/current/pengvin run --scene ${SCENE:-tests/cart.txt} > "$out/run.txt" 2>&1

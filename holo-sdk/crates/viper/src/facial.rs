@@ -849,6 +849,15 @@ impl SkeletonBufferView {
         Some(unsafe { core::ptr::read_unaligned(self.local_ptr(slot)) })
     }
 
+    /// Where `local[slot]` and `object[slot]` are (debugging).
+    pub fn local_address(&self, slot: usize) -> usize {
+        self.local_ptr(slot) as usize
+    }
+
+    pub fn object_address(&self, slot: usize) -> usize {
+        self.object_ptr(slot) as usize
+    }
+
     /// Writes `local[slot]`.
     #[inline]
     pub fn write_local(&mut self, slot: usize, xf: TransformV) -> bool {

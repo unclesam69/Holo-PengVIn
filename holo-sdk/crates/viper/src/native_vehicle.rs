@@ -890,7 +890,39 @@ struct Wheel {
     radius: f32,
 }
 
+/// A harness vertex in the horse's bind pose, with its bones (indices into the model's joints).
+struct HarnessVertex {
+    index: usize,
+    position: [f32; 3],
+    normal: [f32; 3],
+    bones: [(usize, f32); 4],
+}
+
+/// Where RDR2 stands the horse in the wagon's frame (right, forward, up), before the mesh offset.
+/// `tools/rdr2_vehicle_glb.py` places the harness there.
+pub const CART_HITCH: [f32; 3] = [0.0, 3.88, -0.08];
+
+/// Where the shafts hinge on the front axle's frame (forward, up), before the mesh offset. What of
+/// group 250 lies ahead of it swings up and down with the horse.
+pub const SHAFT_HINGE: [f32; 2] = [1.77, -0.235];
+
+/// The reins (group 248): left then right, each of this many rings of four corners, and the ring
+/// that passes through the collar. `tools/rdr2_vehicle_glb.py` makes them.
+const REIN_RINGS: usize = 25;
+const REIN_BEND: usize = 8;
+/// The bit's and the collar's rings on the left, in the horse's bind pose.
+const REIN_BIT: [f32; 3] = [0.075, -1.375, 0.645];
+const REIN_RING: [f32; 3] = [0.15, -0.545, 0.80];
+
+/// How much further off the horse's body the harness sits than in the model (m).
+const HARNESS_LIFT: f32 = 0.022;
+
 struct WheelStream {
+    harness: Vec<HarnessVertex>,
+    /// Buffer indices of the reins' vertices, in the order they were made.
+    reins: Vec<usize>,
+    /// The harness's bones at the bit and at the collar ring, left then right.
+    rein_bones: [[[(usize, f32); 4]; 2]; 2],
     cpu: usize,
     gpu: usize,
     len: usize,
@@ -900,6 +932,10 @@ struct WheelStream {
     origin: [f32; 3],
     scale: [f32; 3],
     wheels: Vec<Wheel>,
+    /// How each of `wheels` was last written: yaw, spin, pivot and the shafts' tilt.
+    placed: Vec<Option<[f32; 5]>>,
+    /// [`SHAFT_HINGE`] in the vehicle's frame (up, forward).
+    hinge: [f32; 2],
     last: Option<CartPose>,
 }
 
@@ -910,6 +946,8 @@ impl WheelStream {
         d: &VehGeom,
         prep: &Prepared,
         remap: &[u32],
+        asset: &GlbAsset,
+        offset: [f32; 3],
     ) -> Option<Self> {
         let cpu = ptr(vb + nm::SGA_BUF_CPU_PTR)?;
         let gpu = ptr(vb + nm::SGA_BUF_GPU_ADDR)?;
@@ -970,8 +1008,50 @@ impl WheelStream {
                 radius,
             });
         }
+        // CartAtlasV4: group 249 is the harness, skinned to the horse. Take its vertices back to the
+        // horse's bind pose (packed order is up, forward, right; the bind pose faces backwards).
+        let mut harness = Vec::new();
+        for (src, &dst) in remap.iter().enumerate() {
+            if dst as usize >= n || prep.colors[src][3] != 249 {
+                continue;
+            }
+            let (Some(j), Some(w)) = (asset.joints.get(src), asset.weights.get(src)) else { continue };
+            let [up, fwd, right] = prep.vs[src];
+            let [nx, ny, nz] = prep.normals[src];
+            harness.push(HarnessVertex {
+                index: dst as usize,
+                position: [
+                    offset[0] + CART_HITCH[0] - right,
+                    offset[1] + CART_HITCH[1] - fwd,
+                    up - offset[2] - CART_HITCH[2],
+                ],
+                normal: [-nx, -ny, nz],
+                bones: [0, 1, 2, 3].map(|k| (j[k] as usize, w[k])),
+            });
+        }
+        let mut reins: Vec<usize> = Vec::new();
+        for (src, &dst) in remap.iter().enumerate() {
+            if (dst as usize) < n && prep.colors[src][3] == 248 {
+                reins.push(dst as usize);
+            }
+        }
+        if reins.len() != 8 * REIN_RINGS || harness.is_empty() {
+            crate::log!("native_vehicle: no reins ({} vertices)", reins.len());
+            reins.clear();
+        }
+        let near = |p: [f32; 3], side: f32| {
+            let d = |v: &HarnessVertex| {
+                let e = [v.position[0] - p[0] * side, v.position[1] - p[1], v.position[2] - p[2]];
+                e[0] * e[0] + e[1] * e[1] + e[2] * e[2]
+            };
+            harness.iter().min_by(|a, b| d(a).total_cmp(&d(b))).map_or([(0, 0.0); 4], |v| v.bones)
+        };
+        let rein_bones = [1.0, -1.0].map(|s| [near(REIN_BIT, s), near(REIN_RING, s)]);
         let word = |k: usize| f32::from_le_bytes(built.bytes[k * 4..k * 4 + 4].try_into().unwrap());
         Some(Self {
+            harness,
+            reins,
+            rein_bones,
             cpu,
             gpu,
             len,
@@ -981,13 +1061,118 @@ impl WheelStream {
             origin: [word(24), word(25), word(26)],
             scale: [word(28), word(29), word(30)],
             wheels,
+            placed: Vec::new(),
+            hinge: [SHAFT_HINGE[1] + offset[2], SHAFT_HINGE[0] + offset[1]],
             last: None,
         })
     }
 
-    fn pose(&mut self, pose: CartPose) {
-        if self.last == Some(pose) || !writable(self.cpu, self.len) {
+    /// Writes one vertex (packed order: up, forward, right; the normal in vehicle order).
+    fn write(&self, index: usize, p: [f32; 3], n: [f32; 3]) {
+        let quant = |k: usize, max: f32| ((p[k] - self.origin[k]) / self.scale[k] + 0.5).clamp(0., max) as u32;
+        let (a, b, x) = (quant(0, 16777215.), quant(1, 16777215.), quant(2, 65535.));
+        let at = self.cpu + self.position + index * 8;
+        // SAFETY: indices were remapped into the checked, private position channel.
+        unsafe {
+            wru(at, (a << 8) | (b & 255));
+            wru(at + 4, (b >> 8) | (x << 16));
+        }
+        let packed = match self.format {
+            24 => crate::native_mesh::pack_norm_10_10_10_2(n),
+            41 => crate::native_mesh::pack_normal_frame(n, None, 1.0),
+            _ => return,
+        };
+        // SAFETY: only validated four-byte normal channels reach this point.
+        unsafe { wru(self.cpu + self.normal + index * 4, packed) };
+    }
+
+    /// Skins the harness: `bones` take the horse's bind pose to the vehicle's frame, per joint.
+    fn pose_harness(&self, bones: &[BoneMatrix]) {
+        let lift = HARNESS_LIFT;
+        for v in &self.harness {
+            let mut at = v.position;
+            // Behind the collar, away from the middle of the horse's barrel.
+            let part = ((at[1] + 0.5) / 0.2).clamp(0.0, 1.0) * lift;
+            if part > 0.0 {
+                let (x, z) = (at[0], at[2] - 0.15);
+                let l = (x * x + z * z).powf(0.5).max(1e-3);
+                at[0] += x / l * part;
+                at[2] += z / l * part;
+            }
+            let (mut p, mut n) = ([0.0f32; 3], [0.0f32; 3]);
+            for &(b, w) in &v.bones {
+                let Some(m) = bones.get(b).filter(|_| w > 0.0) else { continue };
+                for r in 0..3 {
+                    let [x, y, z, t] = m[r];
+                    p[r] += w * (x * at[0] + y * at[1] + z * at[2] + t);
+                    n[r] += w * (x * v.normal[0] + y * v.normal[1] + z * v.normal[2]);
+                }
+            }
+            self.write(v.index, [p[2], p[1], p[0]], n);
+        }
+    }
+
+    /// Lays the reins from the bit through the collar's ring to `hands` (left, right).
+    fn pose_reins(&self, bones: &[BoneMatrix], hands: &[[f32; 3]; 2]) {
+        if self.reins.is_empty() {
             return;
+        }
+        for (s, hand) in hands.iter().enumerate() {
+            let side = [1.0, -1.0][s];
+            let at = |p: [f32; 3], set: &[(usize, f32); 4]| {
+                let mut o = [0.0f32; 3];
+                for &(b, w) in set {
+                    let Some(m) = bones.get(b).filter(|_| w > 0.0) else { continue };
+                    for r in 0..3 {
+                        o[r] += w * (m[r][0] * p[0] * side + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]);
+                    }
+                }
+                o
+            };
+            let bit = at(REIN_BIT, &self.rein_bones[s][0]);
+            let ring = at(REIN_RING, &self.rein_bones[s][1]);
+            // Each stretch hangs a little.
+            let point = |k: usize| {
+                let (a, b, t, sag) = if k < REIN_BEND {
+                    (bit, ring, k as f32 / REIN_BEND as f32, 0.05)
+                } else {
+                    (ring, *hand, (k - REIN_BEND) as f32 / (REIN_RINGS - 1 - REIN_BEND) as f32, 0.10)
+                };
+                let mut p = [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+                p[2] -= sag * 4.0 * t * (1.0 - t);
+                p
+            };
+            for k in 0..REIN_RINGS {
+                let (p, a, b) = (point(k), point(k.saturating_sub(1)), point((k + 1).min(REIN_RINGS - 1)));
+                // Along the rein, level across it, and upright.
+                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(0.5).max(1e-5);
+                let d = d.map(|v| v / l);
+                let l = (d[0] * d[0] + d[1] * d[1]).powf(0.5).max(1e-5);
+                // (The rest pose faces the other way, so its +x is the wagon's left.)
+                let x = [-d[1] / l, d[0] / l, 0.0];
+                let u = [d[1] * x[2] - d[2] * x[1], d[2] * x[0] - d[0] * x[2], d[0] * x[1] - d[1] * x[0]];
+                let up = if u[2] < 0.0 { -1.0 } else { 1.0 };
+                let left = if x[0] > 0.0 { -1.0 } else { 1.0 };
+                for (c, (i, j)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0f32)].into_iter().enumerate() {
+                    let (i, j) = (i * left, j * up);
+                    let v = [0, 1, 2].map(|q| p[q] + x[q] * i * 0.004 + u[q] * j * 0.010);
+                    let n = [0, 1, 2].map(|q| (x[q] * i + u[q] * j) * core::f32::consts::FRAC_1_SQRT_2);
+                    self.write(self.reins[(s * REIN_RINGS + k) * 4 + c], [v[2], v[1], v[0]], n);
+                }
+            }
+        }
+    }
+
+    fn pose(&mut self, pose: CartPose, harness: Option<&[BoneMatrix]>, hands: &[[f32; 3]; 2]) {
+        let harness = harness.filter(|_| !self.harness.is_empty());
+        self.placed.resize(self.wheels.len(), None);
+        if (self.last == Some(pose) && harness.is_none()) || !writable(self.cpu, self.len) {
+            return;
+        }
+        if let Some(bones) = harness {
+            self.pose_harness(bones);
+            self.pose_reins(bones, hands);
         }
         for (group, wheel) in self.wheels.iter().enumerate() {
             // 250 = yoke and shafts, 251/252 = front wheels, 253/254 = rear wheels,
@@ -1001,35 +1186,31 @@ impl WheelStream {
             } else {
                 0.0
             };
+            // (Most of the wagon stands still in the vehicle's frame most of the time.)
+            let tilt = if group == 0 { pose.shafts } else { 0.0 };
+            let how = [yaw, phase, pose.pivot[0], pose.pivot[1], tilt];
+            if self.placed.get(group) == Some(&Some(how)) {
+                continue;
+            }
+            if let Some(p) = self.placed.get_mut(group) {
+                *p = Some(how);
+            }
             let spin = viper_rt::math::forward(phase);
-            let (s, c) = (-spin.x, spin.y);
-            let [z, y] = wheel.center;
+            let turning = (-spin.x, spin.y, wheel.center);
+            let tilted = viper_rt::math::forward(-tilt);
+            let tilted = (-tilted.x, tilted.y, self.hinge);
             for v in &wheel.vertices {
                 let [up, forward, right] = v.position;
+                // (The bolts reach a little behind the hinge.)
+                let (s, c, [z, y]) = if tilt != 0.0 && forward > self.hinge[1] - 0.03 { tilted } else { turning };
                 let h = z + c * (up - z) - s * (forward - y);
                 let dy = y + s * (up - z) + c * (forward - y) - pose.pivot[1];
                 let dx = right - pose.pivot[0];
-                let quant =
-                    |k: usize, p: f32, max: f32| ((p - self.origin[k]) / self.scale[k] + 0.5).clamp(0., max) as u32;
-                let a = quant(0, h, 16777215.);
-                let b = quant(1, pose.pivot[1] + sy * dx + cy * dy, 16777215.);
-                let x = quant(2, pose.pivot[0] + cy * dx - sy * dy, 65535.);
-                let at = self.cpu + self.position + v.index * 8;
-                // SAFETY: indices were remapped into the checked, private position channel.
-                unsafe {
-                    wru(at, (a << 8) | (b & 255));
-                    wru(at + 4, (b >> 8) | (x << 16));
-                }
                 let [nx, ny, nz] = v.normal;
                 let nf = c * ny + s * nz;
                 let nn = [cy * nx - sy * nf, sy * nx + cy * nf, c * nz - s * ny];
-                let packed = match self.format {
-                    24 => crate::native_mesh::pack_norm_10_10_10_2(nn),
-                    41 => crate::native_mesh::pack_normal_frame(nn, None, 1.0),
-                    _ => continue,
-                };
-                // SAFETY: only validated four-byte normal channels reach this branch.
-                unsafe { wru(self.cpu + self.normal + v.index * 4, packed) };
+                let at = [h, pose.pivot[1] + sy * dx + cy * dy, pose.pivot[0] + cy * dx - sy * dy];
+                self.write(v.index, at, nn);
             }
         }
         self.last = Some(pose);
@@ -1037,29 +1218,82 @@ impl WheelStream {
     }
 }
 
+/// A 3x4 matrix by rows.
+pub type BoneMatrix = [[f32; 4]; 3];
+
 #[derive(Default, Clone, Copy, PartialEq)]
 pub struct CartPose {
     pub travel: [f64; 4],
     pub body: f32,
     pub yoke: f32,
+    /// The shafts' tilt at their hinge (radians, up positive).
+    pub shafts: f32,
     pub pivot: [f32; 2],
 }
 
 impl VehicleMeshSwap {
-    pub fn pose_cart(&mut self, pose: CartPose) {
+    /// `hands`: where the reins end, left and right, in the vehicle's frame (right, forward, up).
+    pub fn pose_cart(&mut self, pose: CartPose, harness: Option<&[BoneMatrix]>, hands: &[[f32; 3]; 2]) {
         if self.restored
             || !pose.travel.iter().all(|v| v.is_finite())
             || !pose.body.is_finite()
             || !pose.yoke.is_finite()
+            || !pose.shafts.is_finite()
         {
             return;
         }
         let Some(stream) = self.wheels.as_mut() else { return };
         if let Some(&(slot, _, installed)) = self.more_redirects.first() {
             if rd::<usize>(slot) == Some(installed) {
-                stream.pose(pose);
+                stream.pose(pose, harness, hands);
             }
         }
+    }
+}
+
+/// The drawables whose LOD slots point at a private copy: (drawable, copy, (address, original, ours)).
+static REDIRECTED: viper_rt::sys::Mutex<Vec<(usize, usize, Vec<(usize, usize, usize)>)>> = viper_rt::sys::Mutex::new(Vec::new());
+/// Drawables somebody wants to hear about when the game destroys them, and the ones it did.
+static WATCHED: viper_rt::sys::Mutex<(Vec<usize>, Vec<usize>)> = viper_rt::sys::Mutex::new((Vec::new(), Vec::new()));
+
+/// Asks for `drw` to turn up in [`take_destroyed`] once the game destroys it.
+pub fn watch_drawable(drw: usize) {
+    let mut w = WATCHED.lock();
+    if !w.0.contains(&drw) {
+        w.0.push(drw);
+    }
+}
+
+/// The watched drawables destroyed since the last call.
+pub fn take_destroyed() -> Vec<usize> {
+    core::mem::take(&mut WATCHED.lock().1)
+}
+
+/// The game is about to destroy `drw` (on whichever thread that is): it frees what the LOD slots
+/// point at, so they get their own models back first.
+///
+/// # Safety
+/// From the drawable's destructor, before the original runs.
+pub unsafe fn drawable_going(drw: usize) {
+    let gone = {
+        let mut r = REDIRECTED.lock();
+        r.iter().position(|e| e.0 == drw).map(|i| r.swap_remove(i))
+    };
+    if let Some((_, copy, slots)) = gone {
+        for (a, old, new) in slots {
+            // SAFETY: inside the drawable, which lives until its destructor returns.
+            unsafe {
+                if core::ptr::read_unaligned(a as *const usize) == new {
+                    wru::<usize>(a, old);
+                }
+            }
+        }
+        crate::native_mesh::release_private(copy);
+    }
+    let mut w = WATCHED.lock();
+    if let Some(i) = w.0.iter().position(|&d| d == drw) {
+        w.0.swap_remove(i);
+        w.1.push(drw);
     }
 }
 
@@ -1079,6 +1313,8 @@ pub struct VehicleMeshSwap {
     redirect: Option<(usize, usize, usize)>,
     /// Private copy: (address, original value, value written), put back on restore.
     more_redirects: Vec<(usize, usize, usize)>,
+    /// The private copy of the drawable (0: none).
+    copy: usize,
     pub verts: usize,
     pub tris: usize,
     restored: bool,
@@ -1140,6 +1376,14 @@ impl VehicleMeshSwap {
         }
         self.restored = true;
         if self.redirect.is_some() {
+            // Not there any more: the game has destroyed the drawable, and its address may be another's.
+            let ours = {
+                let mut r = REDIRECTED.lock();
+                r.iter().position(|e| e.0 == self.drawable && e.1 == self.copy).map(|i| r.swap_remove(i))
+            };
+            if ours.is_none() {
+                return;
+            }
             // Only where it still holds what we wrote (the drawable may have streamed out).
             for &(a, old, new) in &self.more_redirects {
                 if rd::<usize>(a) == Some(new) {
@@ -1147,6 +1391,7 @@ impl VehicleMeshSwap {
                     unsafe { wru::<usize>(a, old) };
                 }
             }
+            crate::native_mesh::release_private(self.copy);
             return;
         }
         let mut skipped = 0;
@@ -1359,6 +1604,7 @@ fn install_private(
     remap: &mut Vec<u32>,
     opts: &VehicleMeshOptions,
     palette: Option<Vec<[u8; 4]>>,
+    asset: &GlbAsset,
 ) -> Option<VehicleMeshSwap> {
     let (mi, gi, model, d) = (all[primary].0, all[primary].1, all[primary].2, &all[primary].3);
     if mi != 0 {
@@ -1381,8 +1627,9 @@ fn install_private(
         if start < 128 || start + 8 * b.verts as usize > built.bytes.len() {
             return None;
         }
+        // Forward reaches past the horse's nose, for the harness.
         let origin = [opts.offset[2] - 2., opts.offset[1] - 5., opts.offset[0] - 5.];
-        let scale = [4.0f32 / 16777215., 10. / 16777215., 10. / 65535.];
+        let scale = [4.5f32 / 16777215., 12. / 16777215., 10. / 65535.];
         for k in 0..3 {
             built.bytes[96 + k * 4..100 + k * 4].copy_from_slice(&origin[k].to_le_bytes());
             built.bytes[112 + k * 4..116 + k * 4].copy_from_slice(&scale[k].to_le_bytes());
@@ -1409,6 +1656,7 @@ fn install_private(
     // original's shader group and skeleton).
     let lod0 = ptr(copy + nm::DRAWABLE_LODS)?;
     let mut redirects: Vec<(usize, usize, usize)> = Vec::new();
+    let mut live = REDIRECTED.lock();
     for k in 0..DRAWABLE_LOD_COUNT {
         let a = drw + nm::DRAWABLE_LODS + k * 8;
         let old = rd::<usize>(a).unwrap_or(0);
@@ -1418,8 +1666,10 @@ fn install_private(
             redirects.push((a, old, lod0));
         }
     }
+    live.push((drw, copy, redirects.clone()));
+    drop(live);
     crate::log!("native_vehicle: drawable {drw:#x}: {} LOD slot(s) now show the private mesh", redirects.len());
-    let wheels = if opts.cart_wheels { WheelStream::new(_vb, &built, d, prep, remap) } else { None };
+    let wheels = if opts.cart_wheels { WheelStream::new(_vb, &built, d, prep, remap, asset, opts.offset) } else { None };
     Some(VehicleMeshSwap {
         wheels,
         drawable: drw,
@@ -1429,6 +1679,7 @@ fn install_private(
         palette,
         redirect: Some((0, 0, gi)),
         more_redirects: redirects,
+        copy,
         verts: b.verts as usize,
         tris: prep.tris.len(),
         restored: false,
@@ -1560,7 +1811,7 @@ pub fn install_vehicle_mesh(drw: usize, asset: &GlbAsset, opts: &VehicleMeshOpti
 
     let mut remap = Vec::new();
     if opts.private_at != 0 {
-        return install_private(drw, &all, primary, &prep, &mut remap, opts, palette.map(|(p, _)| p));
+        return install_private(drw, &all, primary, &prep, &mut remap, opts, palette.map(|(p, _)| p), asset);
     }
 
     // Distribute the triangles over the hosts, largest prefix that fits each.
@@ -1609,6 +1860,7 @@ pub fn install_vehicle_mesh(drw: usize, asset: &GlbAsset, opts: &VehicleMeshOpti
         palette: palette.map(|(p, _)| p),
         redirect: None,
         more_redirects: Vec::new(),
+        copy: 0,
         verts: 0,
         tris: prep.tris.len(),
         restored: false,

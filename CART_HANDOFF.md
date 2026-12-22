@@ -1,165 +1,96 @@
-# GTA VI horse and wagon handoff
+# RDR2 horse and wagon in GTA VI: handoff
 
-Updated 2026-12-21 · PengVIn on Linux · Xbox build 1.0.2.1 · Holo Player Skin
+Updated 2026-12-21. PengVIn on Linux, GTA VI Xbox build 1.0.2.1, mod `holo-player-skin`.
+`HANDOFF.md` covers the character side of the mod. The previous version of this file, about the old low-seat wagon, is in `private/docs/CART_HANDOFF.before-rdr2.md`.
 
-## Start here
+## The goal
 
-William wants a horse that leads into a turn, shafts and front wheels that turn with it, and a wagon that tracks behind like a hitched trailer. Lucia should sit naturally on the front bench. **The open issue is her left leg.** It looked attached to the turning assembly. The latest build gives it a separate lower step. The user has not yet confirmed the result in manual driving.
+RDR2's `cart06`, in GTA VI, looking and working as it does in RDR2: its model, harness, handling and animations, not a reskinned golf cart.
 
-The working tree is `/home/william2/Holo-PengVIn`, branch `master`, HEAD `7998e4e` at handoff. **The cart changes are uncommitted, including new untracked source files.** A fresh checkout will miss them. Preserve the working tree, including unrelated hair and model edits. Nothing from this cart pass was pushed. Keep the private RDR2 assets and test captures local. See `HANDOFF.md` and `PENGVIN_PORT.md` for the broader character port. Hair work is paused.
+## State of the tree
 
-**Installed now.** The normal release-profile library and matching CartAtlasV3 asset are installed. The temporary forced seating, velocity, heading and ankle logging from the road tests are absent. The live settings retain `debug = true` and `native_room_scale = 8`. Test autospawn and road teleport are off. Use **RightAlt** to spawn or remove the rig. For a manual test, start on a clear road with turning room. The toggle leaves Lucia where she is. Enter the caddy using the usual vehicle controls.
+- Branch `master`. The first wagon commit, `139463f`, is **local only**. The commit after it holds everything described here, and is local too.
+- Never commit the owner's own uncommitted edits to `holo-sdk/crates/viper/src/hair_sim.rs` and `tools/full_detail.py`. Stage files by name.
+- RDR2 assets are for private use. They live in `private/` (git-ignored) and in the live models folder. Nothing gets pushed or published without asking.
+- Windows drives are mounted read-only. Only read from them.
 
-### First evidence to review
+## What is implemented
 
-| Local file under the repo | What it shows |
-|---|---|
-| `private/cart-test38/shots/cart4.png` and `cart6.png` | Driver from the left, lower shoe, bench, footboard and shaft clearance |
-| `private/cart-test38/shots/cart10.png` and `cart14.png` | Articulation and driver posture through the turn |
-| `private/cart-test38/mod.log` and `run.txt` | Last scripted run, three body swaps, texture bindings, stock wheel hiding, seat and ankle samples |
-| `private/cart-test28/shots/cart12.png` | Earlier failure where the hips reached the target but the torso folded into the seat |
-| `private/cart-test34/shots/cart10.png` | Right foot on the upper step while the left leg still crossed the boards |
+| Part | How it works | Where |
+|---|---|---|
+| Wagon | RDR2's full-size model with textures. Shafts and front wheels steer, four wheels roll | `native_vehicle.rs`, `tools/rdr2_vehicle_glb.py` |
+| Ride | The wagon has its own motion model with RDR2's handling numbers. A hidden `caddy` is carried along for its seat and collision | `horse_cart.rs`, `cart_hitch.rs` |
+| Horse | Always the same bay horse, held between the shafts. It refuses water, walls and steep steps | `horse_cart.rs` |
+| Horse's gaits | RDR2's draft-horse walk, trot, canter and gallop, with turning, pulling hard and backing up | `gaits.rs`, `driver.rs`, `tools/rdr2_horse_anim.py` |
+| Harness and reins | RDR2's draft harness, skinned to the horse's bones. The reins run to the driver's hands | `horse_cart.rs` |
+| Driver | RDR2's sitting, leaning, rein and reversing clips | `driver.rs`, `tools/rdr2_driver_anim.py` |
+| Getting on and off | RDR2's clips, from either side and several angles | `driver.rs`, `tools/rdr2_mount_anim.py` |
+| Crash guards | One for a race in the game's collision report, one for the game freeing our mesh | `pair_guard.rs`, `drawable_guard.rs` |
 
-The last road run exited successfully. The screenshots came from a temporary scripted drive with the same seat and mesh changes. The normal installed build still needs a manual drive, entry and exit check. A successful process exit or an accurate hip position alone proves very little about the rendered pose.
+Controls: **RightAlt** brings the wagon out or removes it, **E** gets on and off, W/A/S/D drive.
 
-## What works and what remains
+## Fixed in the last session
 
-- The wooden wagon has a texture atlas and four rolling wheels. The caddy's original rubber wheels and separate seat and steering meshes are hidden in the tested views. The yellow object seen at the old spawn was the deck umbrella. Leave the scenery alone.
-- The horse, shafts and front wheels steer together. The wagon bed, bench and rear axle trail behind. The horse uses the game's locomotion animations. The underlying caddy still supplies propulsion, steering and collision. The hitch is a visual and kinematic approximation. There is no separate simulated trailer body or force transmitted by the horse.
-- Lucia sits upright on the lowered front bench in the latest captures. The left shoe is visible on the recessed side. Her left knee still comes close to the seat edge, and shoe contact can vary. Her hands use the caddy animation, with no reins. Check sharp turns, braking, reversing, slopes and uneven ground before calling the fit finished.
-- The visible wagon extends beyond the caddy collision volume. Shared drawable and bind-pose changes can affect other loaded caddies while this one is active. Verify restoration after removal, streaming and respawn.
+1. **The violent shaking.** The hidden vehicle was given its whole position error as velocity every frame. In some sessions that velocity takes effect one frame late. The correction then overshoots and never settles: each error equals the last one minus the one before it. Measured fits were a = 1.00, b = -1.00 (run 108) and 0.97, -0.99 (run 109). The wagon now moves with the intended motion and makes up a quarter of the error per frame.
+   With lateness forced (run 111), the old way threw it 0.75 m on average at a trot and 2.1 m at worst. The new way stayed within 5 mm at a trot and about 5 cm at a gallop.
+   The size box and the horse's gaits were suspected first. Neither was the cause: runs 107 and 108 shook with each of them turned off in turn.
+2. **Folded necks and collarbones.** The openRAGE reader assumed the missing quaternion component is always `w` in RDR2 clips. Two bits in the channel item say which one it is. This changed 357 of 6,020 horse joint tracks and some of the mounting clips; both `.anim` files were repacked. In the driver clips only an unused hand helper changed, so `Cart06Driver.anim` is as it was.
+3. **RDR2's gaits never reached the horse's body.** An earlier note said they worked. That was wrong: only the harness followed them. A horse's body is skinned by a second function, `0x534DBA0`, just before the one that was hooked, `0x4E333F0`. Both are hooked now, the new one for the horse only.
+4. **The horse's face stayed behind.** Ears and muzzle are a separate skeleton with no parent bone in the main one. `Target::carry_faces` moves it with the nearest animated bone.
 
-## How the rig works
+**Last checks of the installed build.** Run 118, a scripted drive up the runway: walk to 13.7 m/s, stop and back up. The wagon stayed within 1.2 cm, a frame took 18.4 ms (median, about 54 fps), and in the pictures horse, face and harness move together. Run 119, real key presses: on, drive, off, on, off all worked, with no wedging and no crash.
 
-| Responsibility | Source |
-|---|---|
-| Spawn, removal, settings, mesh lifecycle, gait, seat placement and queued calls | `model/src/horse_cart.rs` |
-| Trailer solver and three motion tests | `model/src/cart_hitch.rs` and `model/tests/cart_hitch.rs` |
-| Per-frame dispatch, live settings, action and unload | `model/src/lib.rs` |
-| PengVIn native service and fragment draw observation | `model/src/pengvin.rs` and `model/src/draw_spy.rs` |
-| Vehicle mesh buffers, wheel discovery, `WheelStream`, `CartPose` and `CartSeat` | `holo-sdk/crates/viper/src/native_vehicle.rs` |
-| Shared private-mesh implementation and texture decoding | `holo-sdk/crates/viper/src/native_mesh.rs` and `model/src/tex_decode.rs` |
-| Asset conversion and `fit_footwell` | `tools/rdr2_vehicle_glb.py` |
-| RightAlt handling | `holo-sdk/crates/viper-rt/src/keys.rs` |
-| Spawn smoke test | `tests/cart-run.sh` and `tests/cart.txt` |
+## What we learned about the game
 
-### Motion and coordinates
+- **Skinning.** `0x4E333F0` takes a job whose first field is the skeleton. `0x534DBA0` takes the skeleton itself. A pose written there is seen and nothing else; the game's own transforms go back at the next tick (`give_back`). Writing the player's pose from `0x534DBA0` as well showed the golf-cart pose again (run 116), probably because it runs before her animation is finished. So that hook handles the horse only.
+- **Order in a frame:** animation, then skinning, then our tick.
+- **Skeletons.** GTA VI's horse (`crm_horse_generic_m_00`) has RDR2's horse skeleton (`meta_base_horse_01`) bone for bone, so RDR2 rotations go on unchanged. People match closely enough for the same.
+- **Moving a vehicle.** `SET_ENTITY_ROTATION` wipes velocity, so queue the velocity after it. A resting vehicle's physics sleeps and ignores velocity: call `activate_physics`. Never correct a full error every frame.
+- **Natives** only run in `HoloMod::tick`; `horse_cart.rs` queues them. The mod's `dt` is a fixed 1/60, so use `viper_rt::sys::now_us()` for real time.
+- **Near bodies stream in and out.** The log's "the game unloaded body" is the game unloading and reloading the detailed vehicle body. Our mesh is written again each time.
+- **Crash addresses.** `0x140115465` is the collision race that `pair_guard.rs` guards against. `0x140003BF4` was the game freeing our mesh.
+- **RDR2 clips.** The horse's clips are in `anim_0.rpf/anim/megadictionaries/clip_mega_creatures_mammal.rpf/hash/`: `D7C4E80B` (normal), `260D7978` (draft, normal), `74B8F48B` (draft, straining). A clip has several layers, each moving bones of its own.
 
-Vehicle offsets are metres in **right, forward, up** order. The exported model uses RDR2 axes. The converter emits glTF `(-x, z, y)`. The packed vehicle position stream uses **up, forward, right**. Mixing these conventions can look like a physics problem.
-
-The host is `caddy` and the horse is `crm_horse_generic_m_00`. The cart spawns about five metres in front of the player, side-on. The horse is placed at the rotated hitch point every frame in the default `set` mode. A go-to task ahead drives its gait. Reissuing it continuously resets the gait. In reverse the horse stands while being repositioned, so expect sliding.
-
-`Trailer::follow` projects the previous rear axle toward the new front pivot and maintains a 1.683 m wheelbase. Steering input leads the horse, with yaw rate as a fallback. Body angle relative to the caddy is limited to ±0.49 radians. Horse-to-body articulation is limited to ±0.62 radians, about 35.5°. Each wheel accumulates its own path length so inner and outer wheels roll different distances. Teleports over five metres reset tracking. For V3 the pivot comes from the asset plus the mesh offset. `cart_shaft_pivot` is a fallback for older meshes.
-
-The atlas stores group IDs in the alpha byte of `COLOR_0`. Preserve those bytes when editing the GLB.
-
-| ID | Motion |
-|---|---|
-| 250 | Turntable, drawbar, shafts and fittings follow the horse |
-| 251 / 252 | Front left and right wheels follow the horse and spin |
-| 253 / 254 | Rear left and right wheels follow the bed and spin |
-| 255 | Body, bench and both footboard levels follow the bed |
-
-The converter identifies the moving assembly from the dominant original skin joint, including `draft_yoke`, `draft_yoke_1`, `neckyoke_lf` and `neckyoke_rf`. The renderer rotates normals with positions and uses a wider packed position range to avoid clipping the turning shafts.
-
-## What we learned about Lucia's pose
-
-The following observations are specific to this caddy and game build. Other vehicles may use different skeletons and animation constraints.
-
-1. **A mesh swap leaves the original driver animation active.** Hiding the visible seat and wheel left Lucia in the bed. Moving `seat_dside_f` alone placed her hips correctly while her head and shoulders folded sideways. Test 28 still had that problem after moving the steering target. Inspect close-ups.
-2. **Seat placement and limb targets interact.** The stock driver anchor is approximately `(-0.256, -0.267, 0.543)`. The early full-height target was `(-0.307, 0.842, 1.383)`. Moving just the pedals changed the legs. A direct whole-body object-transform write did not persist in the rendered frame. Reducing the forward shift helped, but the full height still caused hunching in test 32.
-3. **Move the wagon into reach.** The low-seat conversion scales height by 0.71 about the ground plane and scales wheel diameters on both axes. We moved the wagon and horse back together. V3's straight driver target is approximately `(-0.307, -0.093, 0.866)`. It rotates around the pivot with the bed. The seat adjustment runs only for the V3 mesh after a successful swap.
-4. **The two feet behave differently.** Test 35 measured a seated left ankle roughly 0.76 m below the driver origin and a right ankle about 0.39 m below it. These are skeleton object-space measurements. Moving both pedals brought the right shoe up. The tested leg IK modes and explicit targets did not reliably bring the left ankle up. We have no evidence that the left leg is literally parented to the yoke. Its exact animation constraint is unresolved.
-5. **The current solution is geometric.** `fit_footwell` shortens upper planks, adds a recessed left step and vertical riser, and lowers the turning frame underneath. The upper and lower boards are in group 255. A sweep of yoke vertices in the step footprint over ±0.62 radians gave about 6.6 cm minimum vertical clearance. This sampled check does not cover every triangle, shoe pose or road condition.
-
-`CartSeat::apply` checks 141 skeleton bones, 142 active slots and the seat ID at slot 16. It updates bind and instance transforms, the hidden steering assembly at slots 21 and 25, and pedal parent/child pairs 4/5 and 12/13. Saved values are restored only if the current values still match the mod's last writes. Keep the validation and restore paths. Never apply these indices indiscriminately to other vehicles.
-
-### Next pass, in priority order
-
-1. Drive manually with the camera low on Lucia's left side. Compare stopped, accelerating, full left, full right and reversing. Look for the knee crossing the cushion, a floating heel, and any shaft passing through the shoe. Check whether the apparent leg movement follows the bed or the steering frame.
-2. If the shoe still slides, compare ankle and toe positions in **bench space** across frames. Convert skeleton object positions through the ped's world transform and then into the rotated bed frame. Comparing raw skeleton coordinates directly to packed vertices gives misleading results. Tune the recess and seat edge before increasing seat height.
-3. Test entering, exiting, toggling off, respawning and driving past another caddy. Check far and near views. If wheel meshes return, inspect the streamed parts and logs before changing the GLB.
-4. For more convincing pulling, measure horse hoof slip and the rear axle path during real steering. The scripted heading changes bypass normal driver input. Revisit collision and the underlying drive model separately if visual lag is insufficient.
-5. Keep the temporary automation out of the installed library. A repeatable opt-in driving test and a full triangle clearance test would make future adjustments easier.
-
-## GTA VI rendering and PengVIn findings
-
-These details were observed on build 1.0.2.1. Revalidate layouts, part IDs and drawables after an update.
-
-- **Two execution contexts.** The VIper gameplay callback runs from the input hook. PengVIn's native service responds inside `HoloMod::tick` on the script thread. `horse_cart.rs` queues calls and `model/src/pengvin.rs` drains them. The setup requests collision exclusions, event blocking, invincibility, task retention and ragdoll suppression for the horse. Check the log for refused calls. A successful request alone does not establish how long a flag lasts.
-- **The base drawable is too small.** The original caddy body had about 2,358 vertices and room for roughly 1,800 triangles in one geometry. V3 has 19,385 vertices and 12,853 triangles. Private buffers and redirecting the original drawable's LOD slots worked. Replacing the fragment's drawable pointer alone had no visible effect. A broad pointer scan stalled the game in an earlier run.
-- **Preserve every model and geometry slot.** A shortened copy crashed because the renderer used its own geometry mask. Keep `keep_slots = true` and suppress unused meshlets. Preserve the original pointers and restore them on unload.
-- **Near views stream separate bodies.** The two high-detail fragments observed had 52,311 and 34,461 vertices and the same 141-bone skeleton. Their useful geometry was model 0, geometry 2. The draw observer found bodies missed by the original scans. Test 38 logged three successful body writes and diffuse bindings. The observer records up to 64 fragment types per frame. Handler narrowing remains disabled in `horse_cart.rs`. Review that diagnostic path before any distribution.
-- **Wheels stream independently.** The one-bone accessory fragments hid the stock steering wheel and seat. Stock tires remained until `caddy_wheel_drawables` followed the vehicle draw handler's part list and checked ownership, part IDs, skeleton counts and per-LOD vertex counts. The mod retries periodically for late streams. Avoid hiding every small drawable in the area.
-- **Texture choice matters.** The early blurred palette produced stripes. The atlas path wraps repeated UVs, includes gutters, decodes the embedded PNG and waits for the runtime texture before binding. The close caddy body uses shader 10 when available. Keep the fallback paths for older assets.
-
-## Reproduce or roll back
-
-The repo and local installation are separate. Use the normal library together with its matching asset and offsets. The unconverted input is lowercase `cart06.glb`. The generated output is uppercase `Cart06.glb`. Use a case-sensitive filesystem and never overwrite the source.
+## Build, install, test
 
 ```bash
-set -e
-cd /home/william2/Holo-PengVIn
-mods="$HOME/.local/share/PengVIn/mods"
-data="$mods/.pengvin/data/holo-player-skin"
-settings="$data/mods/viper_model_replacement.toml"
-asset="$data/mods/models/Cart06.glb"
-library="$mods/holo-player-skin/libholo_player_skin.so"
-backup=$(mktemp -d "$PWD/private/cart-backup.XXXXXX")
-cp "$library" "$asset" "$settings" "$backup/"
-printf 'Backup saved in %s\n' "$backup"
-
-python3 tools/rdr2_vehicle_glb.py private/rdr2/cart06.glb private/rdr2/Cart06.glb --atlas --low-seat
-(
-  cd model
-  cargo +1.100.1 test --test cart_hitch
-  cargo +1.100.1 build --release --target x86_64-unknown-linux-gnu
-)
+cd ~/Holo-PengVIn/model && cargo +1.100.1 build --release --target x86_64-unknown-linux-gnu
 ```
-
-With PengVIn closed, in the same shell, install the verified pair.
 
 ```bash
-built=model/target/x86_64-unknown-linux-gnu/release/libholo_player_skin.so
-install -m 0755 "$built" "$library"
-install -m 0644 private/rdr2/Cart06.glb "$asset"
-cmp "$built" "$library"
-cmp private/rdr2/Cart06.glb "$asset"
+install -m 0755 ~/Holo-PengVIn/model/target/x86_64-unknown-linux-gnu/release/libholo_player_skin.so ~/.local/share/PengVIn/mods/holo-player-skin/
 ```
 
-Check these existing values under `[mod]` in `$settings`. Preserve other keys. The key binding is `horse_cart = "RightAlt"` under `[keys]` in `$data/viper.toml`.
+Install only with the game closed. Motion tests: `cargo +1.100.1 test --test cart_hitch` in `model/`.
 
-```toml
-cart_model = "caddy"
-cart_mesh_offset = "0,-1.61,0.68"
-cart_horse_offset = "0,1.89,0.45"
-native_room_scale = 8
-```
+In-game runs take over the monitor, so say so first. **Test on the runway** of Southpoint Airfield (`-2783 -4540 2 270`), never the old Key Lento road with its trees.
 
-Defaults include `cart_glb = "Cart06.glb"`, `cart_horse_model = "crm_horse_generic_m_00"`, `cart_horse_follow = "set"` and `cart_horse_lead = 0.5`. The old mesh and horse offsets of −0.6 and 2.9 metres forward belong to earlier geometry. Do not mix them with V3.
-
-**Rollback.** With the game closed, restore all three backup files to `$library`, `$asset` and `$settings` respectively. If a new shell is in use, recover the backup directory printed above. `private/libholo_player_skin.so.browser-install` is the older Mod Browser library, not a matching V3 backup.
-
-### Tests and limits
-
-The isolated integration target passed straight motion, stop and reverse, inside tracking and straightening, and heading wrap in three tests. The broader `cargo test --lib` target previously failed on missing VIper dispatch/link symbols in test builds. It has not been validated. The integration target does not exercise game rendering or limb animation.
-
-For a **spawn smoke test**, close the game first. This starts a fullscreen session for about two minutes and temporarily edits the live settings. Run from the repo root.
-
-```bash
-out=$(mktemp -d "$PWD/private/cart-smoke.XXXXXX")
-AUTOSPAWN=45 bash tests/cart-run.sh "$out"
-grep -E 'horse_cart|native_vehicle: (drawable|private)' "$out/mod.log"
-```
-
-The runner restores the settings on normal exit and saves `toml.orig`. Check the printed game exit code, `run.txt`, `mod.log` and `shots/` even when the wrapper succeeds. After a hard interruption compare the live settings to `toml.orig`. The scene requests a road near `(-2302.4, -5552.7)`. A save load can put Lucia back on the deck, so test-only `cart_test_road` verifies the position and retries before spawning. The stock scene does **not** seat Lucia or reproduce test 38's S-turn. Its captures alone cannot verify her legs.
-
-### Installed snapshot at handoff
-
-SHA-256 values identify this local build. Rebuilds can differ.
-
-| File | SHA-256 |
+| Command | What it does |
 |---|---|
-| `libholo_player_skin.so` | `24314bc497a12b7a9a1ab443b7e2933db428908b84c82e300eb2e47f9c2a4f59` |
-| `Cart06.glb` | `16dbb813094d6d06881f823aa44f0b77b1beb28e5bada2224e123bddcaec4164` |
+| `LIMIT=130 bash private/cart-drive.sh N` | Scripted drive up the runway, with pictures, into `private/cart-testN/` |
+| `bash private/mount.sh N` | Real key presses: on, drive, off, on, off |
+| `MORE='cart_test_late = true' bash private/cart-drive.sh N` | Forces late corrections, old way and new way in turn. Only the old way may shake |
+| `bash private/trace-horse.sh N` | Lists the game code that reads a horse bone. It waits for a `look: unwritten` log line that has since been removed: change what it waits for |
 
+**The next run number is 120.** Look at the pictures as well as the log: the log was clean while the horse was showing the wrong animation.
+
+The clip dumper, the patched openRAGE reader (`clip.rs.patched`, `openrage-rdr2.patch`), skeletons, dumped clips and analysis scripts are in `private/rdr2/tools/`. `~/tools/openrage` itself is **not** patched. Source backups from each step are in `private/rdr2/backup-reins/`.
+
+Live settings are in `~/.local/share/PengVIn/mods/.pengvin/data/holo-player-skin/mods/viper_model_replacement.toml`; the models and `.anim` files are in `models/` beside it.
+
+## Still open
+
+- **Harness while moving** (the owner's note, 2026-12-21): it looks good except the mouthpiece and head part, and the flank and leg pieces. Not looked into yet. A lead: the harness is skinned to 12 bones only, pelvis, spine, neck and head. Nothing in it follows the jaw, the thighs or the muscle helper bones (`MH_*`).
+- The wagon has not had a long drive by hand since the shaking fix.
+- The horse sometimes stops on the open runway: for good at about `-2786, -4352` in run 116, briefly in runs 112 and 118. The cause was not looked into; small debris lies on the runway.
+- The hoof sounds are still the game's own, so they can be out of step with RDR2's gaits.
+- Never tested: a controller, long drives on hills, other vehicles hitting the wagon.
+- Not ported: RDR2's wagon camera, and the springs of the seat and body.
+
+## What's next, in order
+
+1. Fix the harness at the horse's mouth, head, flanks and legs while it moves.
+2. The owner drives it and says what else looks or feels wrong.
+3. Find out why the horse stops on the open runway.
+4. RDR2's wagon camera.
+5. Hoof sounds in step, then seat and body springs.

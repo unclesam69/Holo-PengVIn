@@ -41,6 +41,13 @@ impl Game<'_> {
     /// returned from an action, that makes VIper retry the action until the model is in or
     /// `viper.model_wait_ms` has passed.
     pub fn spawn_ped(&self, model: Model, at: Vec3, heading: f32) -> Result<Ped<'_>> {
+        self.spawn_ped_in(model, at, heading, None)
+    }
+
+    /// Like [`Game::spawn_ped`], in one of the model's own looks (the name hash of an outfit
+    /// preset, see [`crate::outfit_drawables::ped_model_outfit_presets`]) instead of its default
+    /// outfit, which the game may vary from ped to ped. A look the model hasn't got is ignored.
+    pub fn spawn_ped_in(&self, model: Model, at: Vec3, heading: f32, look: Option<u32>) -> Result<Ped<'_>> {
         if !at.is_finite() || !heading.is_finite() {
             return Err(Error::InvalidArgument("position and heading must be finite"));
         }
@@ -55,7 +62,7 @@ impl Game<'_> {
         mark_spawned(ptr, ped.slot);
         // A ped made from the model alone has no outfit (nothing to draw): give it the model's
         // default outfit once that has streamed in.
-        self.defer_dress(ptr, ped.slot, model);
+        self.defer_dress(ptr, ped.slot, model, look);
         crate::log!("spawned ped {model} at ({:.1}, {:.1}, {:.1})", at.x, at.y, at.z);
         Ok(ped)
     }

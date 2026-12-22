@@ -2375,6 +2375,20 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
     unsafe{private_mesh(drw,model,0,false,gd.vb,gd.meshlet_buf,vcl,built,md,hdr)}
 }
 
+/// Title memory handed to private meshes: (the copied drawable it belongs to, address, length, memory
+/// flags); 0 for the owner once that is gone. The game has no call to give it back, so the next mesh
+/// of the same size takes it.
+static PRIVATE_MEMORY: viper_rt::sys::Mutex<Vec<(usize, usize, usize, u64)>> = viper_rt::sys::Mutex::new(Vec::new());
+
+/// `copy` (from [`private_mesh`]) isn't drawn any more: its buffers may be used again.
+pub(crate) fn release_private(copy: usize) {
+    for m in PRIVATE_MEMORY.lock().iter_mut() {
+        if m.0 == copy {
+            m.0 = 0;
+        }
+    }
+}
+
 /// Copies `drw` down to LOD0 model 0's geometry 0 into session-owned memory and gives the copy
 /// new GPU buffers for `built` (vertices) and `md` (meshlets), as big as they need to be (up to
 /// 16 MiB, when `native_room_scale` > 1). `vb_obj` and `md_buf` are the original geometry's vertex
@@ -2385,6 +2399,8 @@ pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool
         let child=player_copy(rd_chk::<usize>(p+off)?,len)?;
         wr::<usize>(p+off,child);Some(child)
     };
+    // An outfit that has just loaded can lie in memory opened since the mappings were last read.
+    viper_rt::sys::invalidate_maps();
     let dst=player_copy(drw,0x100)?;
     let lod=link(dst,nm::DRAWABLE_LODS,0x20)?;
     // keep_slots: every model and geometry slot stays (some of the renderer's loops walk the
@@ -2453,7 +2469,10 @@ pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool
         }
         let mut bytes=alloc::vec![0u8;len];
         bytes[..data.len()].copy_from_slice(data);
-        let backing=create_sga_buffer_from_template(template,&bytes,4)?;
+        let Some(backing)=create_sga_buffer_from_template(template,&bytes,4) else {
+            crate::log!("native_mesh: the game made no buffer of {len} bytes");
+            return None;
+        };
         // The ray tracing builder reads packed index headers on the CPU.
         // A dynamic SGA buffer is GPU-owned on this runtime. Keep a private,
         // immutable title allocation for the index data so both sides see it.
@@ -2463,8 +2482,19 @@ pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool
             type Allocate=unsafe extern "win64" fn(u64,u64,u64,u64)->usize;
             let allocate:Allocate=core::mem::transmute(game_addr(0x0247_4690));
             let flags=rd::<u16>(template+nm::SGA_BUF_TYPE_FMT) as u64;
-            let data_ptr=allocate((flags>>3)&3,flags&3,len as u64,256);
-            if !plausible(data_ptr) || data_ptr>>40!=0 || !crate::native_vehicle::is_writable(data_ptr,len){return None;}
+            let used={
+                let mut p=PRIVATE_MEMORY.lock();
+                p.iter_mut().find(|m|m.0==0 && m.2==len && m.3==flags&31).map(|m|{m.0=dst;m.1})
+            };
+            let data_ptr=used.unwrap_or_else(||allocate((flags>>3)&3,flags&3,len as u64,256));
+            // The game may just have opened this memory: a list of mappings from before says it's closed.
+            viper_rt::sys::invalidate_maps();
+            if !plausible(data_ptr) || data_ptr>>40!=0 || !crate::native_vehicle::is_writable(data_ptr,len){
+                crate::log!("native_mesh: the game's memory for {len} bytes is unusable: {data_ptr:#x}, writable start {} end {}",
+                    crate::native_vehicle::is_writable(data_ptr,16), crate::native_vehicle::is_writable(data_ptr+len-16,16));
+                return None;
+            }
+            if used.is_none() {PRIVATE_MEMORY.lock().push((dst,data_ptr,len,flags&31));}
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr as *mut u8,len);
             let copy=player_copy(template,0x40)?;
             let view=player_copy(rd::<usize>(template+nm::SGA_BUF_VIEW),0x20)?;
@@ -2538,7 +2568,10 @@ pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool
     for (buf,bytes) in [(v,built.bytes.as_slice()),(b,md)] {
         let cpu=rd::<usize>(buf+nm::SGA_BUF_CPU_PTR);
         let gpu=rd::<usize>(buf+nm::SGA_BUF_GPU_ADDR);
-        if !crate::native_vehicle::is_readable(cpu,bytes.len()) || core::slice::from_raw_parts(cpu as *const u8,bytes.len())!=bytes {return None;}
+        if !crate::native_vehicle::is_readable(cpu,bytes.len()) || core::slice::from_raw_parts(cpu as *const u8,bytes.len())!=bytes {
+            crate::log!("native_mesh: the new buffer at {cpu:#x} does not read back");
+            return None;
+        }
         let _=gpu_refresh(gpu,bytes.len());
     }
     wr::<usize>(mesh+nm::MD_BUFFER,b);
