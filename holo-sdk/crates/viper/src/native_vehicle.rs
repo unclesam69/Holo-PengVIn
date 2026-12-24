@@ -914,6 +914,9 @@ const REIN_BEND: usize = 8;
 const REIN_BIT: [f32; 3] = [0.075, -1.375, 0.645];
 const REIN_RING: [f32; 3] = [0.15, -0.545, 0.80];
 
+/// The vertex groups of the load.
+const CARGO: core::ops::RangeInclusive<u8> = 240..=247;
+
 /// How much further off the horse's body the harness sits than in the model (m).
 const HARNESS_LIFT: f32 = 0.022;
 
@@ -1007,6 +1010,16 @@ impl WheelStream {
                 center,
                 radius,
             });
+        }
+        // Groups 240 to 247: the load in the bed, stage by stage.
+        for tag in CARGO {
+            let vertices = remap
+                .iter()
+                .enumerate()
+                .filter(|&(src, &dst)| (dst as usize) < n && prep.colors[src][3] == tag)
+                .map(|(src, &dst)| WheelVertex { index: dst as usize, position: prep.vs[src], normal: prep.normals[src] })
+                .collect();
+            wheels.push(Wheel { vertices, center: [0.0; 2], radius: 1.0 });
         }
         // CartAtlasV4: group 249 is the harness, skinned to the horse. Take its vertices back to the
         // horse's bind pose (packed order is up, forward, right; the bind pose faces backwards).
@@ -1188,12 +1201,21 @@ impl WheelStream {
             };
             // (Most of the wagon stands still in the vehicle's frame most of the time.)
             let tilt = if group == 0 { pose.shafts } else { 0.0 };
-            let how = [yaw, phase, pose.pivot[0], pose.pivot[1], tilt];
+            // What isn't loaded is shrunk to nothing, out of sight in the bed's floor.
+            let absent = group > 5 && group - 6 >= pose.cargo as usize;
+            let how = if absent { [f32::MAX; 5] } else { [yaw, phase, pose.pivot[0], pose.pivot[1], tilt] };
             if self.placed.get(group) == Some(&Some(how)) {
                 continue;
             }
             if let Some(p) = self.placed.get_mut(group) {
                 *p = Some(how);
+            }
+            if absent {
+                let Some(first) = wheel.vertices.first() else { continue };
+                for v in &wheel.vertices {
+                    self.write(v.index, first.position, v.normal);
+                }
+                continue;
             }
             let spin = viper_rt::math::forward(phase);
             let turning = (-spin.x, spin.y, wheel.center);
@@ -1229,6 +1251,8 @@ pub struct CartPose {
     /// The shafts' tilt at their hinge (radians, up positive).
     pub shafts: f32,
     pub pivot: [f32; 2],
+    /// How many of the eight stages of the load are in the bed.
+    pub cargo: u8,
 }
 
 impl VehicleMeshSwap {
@@ -3008,6 +3032,28 @@ impl CartSeat {
             }
         }
     }
+    /// Moves the front passenger's seat beside the driver's, `gap` metres to the right of it.
+    pub fn pair(&mut self, veh: usize, gap: f32) -> Option<()> {
+        let sk = ptr(vehicle_frag_inst(veh)? + FRAG_INST_SKELETON)?;
+        let sd = ptr(sk + nm::SKEL_DATA_ARRAY)?;
+        let bones = ptr(sd + nm::SKEL_DATA_BONES)?;
+        let active = rd::<u32>(sk + nm::SKEL_ACTIVE_BONES)? as usize;
+        let count = rd::<u16>(sd + nm::SKEL_DATA_NUM_BONES)? as usize;
+        if active != 142 || count != 141 {
+            return None;
+        }
+        let find = |id: u32| (0..count).find(|i| rd::<u32>(bones + i * nm::BONE_DATA_STRIDE + nm::BONE_DATA_ID_OFF) == Some(id));
+        let (d, p) = (find(joaat_lower("seat_dside_f"))?, find(joaat_lower("seat_pside_f"))?);
+        let buf = ptr(sk + nm::SKEL_BUFFER)?;
+        let local = |slot: usize| buf + slot * nm::TRANSFORM_V_SIZE + 16;
+        let [x, y, z] = rd::<[f32; 3]>(local(d))?;
+        if ![x, y, z].iter().all(|v| v.is_finite() && v.abs() < 5.0) {
+            return None;
+        }
+        let at = local(p);
+        self.translate(&[bones + p * nm::BONE_DATA_STRIDE + 16, at, at + (active + 1) * nm::TRANSFORM_V_SIZE], [x + gap, y, z])
+    }
+
     /// Move the driver anchor. The seat is parented
     /// directly to the chassis, so its local and object translations coincide.
     pub fn apply(&mut self, veh: usize, target: [f32; 3], yaw: f32) -> Option<()> {

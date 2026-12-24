@@ -50,7 +50,10 @@ mod pair_guard;
 mod driver;
 mod gaits;
 mod hair;
+mod companion;
 mod horse_cart;
+mod market;
+mod merchant;
 #[allow(dead_code)]
 mod drawable_guard;
 mod fallback_d3d12;
@@ -61,6 +64,8 @@ mod ped_names;
 mod ped_tex;
 mod saved;
 mod photo;
+#[cfg(target_os = "linux")]
+mod ride_music;
 mod soldiers;
 mod tex_decode;
 
@@ -527,6 +532,8 @@ struct FrontendState {
     /// toml `play_as = "jason"` / `"lucia"` / any model: switch the player to that model (retried
     /// while the model streams).
     play_as: Option<Model>,
+    /// The `play_as` character has been put on once (see `has_own_model`).
+    play_as_begun: Option<Model>,
     /// The `play_as` character is put in its model's default outfit (the same outfit parts every
     /// time, so the native mesh layout holds), before the mesh swap goes on: the ped dressed, and
     /// the outfit streaming for the one being dressed (with when it started).
@@ -586,6 +593,13 @@ struct FrontendState {
     photo: photo::PhotoSession,
     /// The horse and cart (`horse_cart` key).
     cart: horse_cart::HorseCart,
+    /// The trade carried on from it (`merchant` key).
+    merchant: merchant::Merchant,
+    /// Tunes for the road (`cart_music`).
+    #[cfg(target_os = "linux")]
+    music: ride_music::Music,
+    /// The other of the two, who comes along (`cart_companion`).
+    companion: companion::Companion,
     #[allow(dead_code)]
     debug_cam_lost: u32,
     /// `true` when host `viper_scene3d_*` is unavailable and we render via built-in D3D12 fallback.
@@ -666,7 +680,9 @@ impl FrontendState {
         // player is switched again whenever it isn't the chosen model, outside cutscenes.
         if let Some(want) = self.play_as.filter(|_| self.keep_timer % 20 == 0 && !g.cutscene_active()) {
             match g.player().and_then(|me| me.entity().model()) {
-                Ok(m) if m.hash() == want.hash() => {}
+                Ok(m) if m.hash() == want.hash() => self.play_as_begun = Some(want),
+                // The other lead with a model of their own: `play_as` only chose who to begin as.
+                Ok(m) if self.play_as_begun.is_some_and(|b| b.hash() == want.hash()) && self.has_own_model(m) => {}
                 Ok(_) => match g.set_player_model(want) {
                     Ok(()) => {
                         viper::log!("model-replacement: playing as {}", model_label(want));
@@ -695,12 +711,46 @@ impl FrontendState {
         }
     }
 
+    /// Whether `m` is a lead with a `.glb` of their own, where each of the leads has one.
+    fn has_own_model(&self, m: Model) -> bool {
+        let has = |m: Model| {
+            self.config_rules.iter().any(|r| {
+                matches!(r, ConfigRule::ExternalGlb { target, paths, .. }
+                    if !paths.is_empty() && target.matches_model(m, viper::EntityKind::Ped, None))
+            })
+        };
+        (m.hash() == JASON.hash() || m.hash() == LUCIA.hash()) && has(JASON) && has(LUCIA)
+    }
+
+    /// Brings the other lead along with the wagon, in the model of their own, once the player has
+    /// theirs (two installs at once would share what is kept for the next one).
+    fn tick_companion(&mut self, g: &Game<'_>) {
+        let mine = g.player().and_then(|me| me.model()).ok();
+        let other = mine.filter(|&m| self.has_own_model(m)).map(|m| if m.hash() == LUCIA.hash() { JASON } else { LUCIA });
+        let ready = self.prefer_native_mesh
+            && self.replacer.is_enabled()
+            && self.native_swap.as_ref().is_some_and(|s| s.is_textured())
+            && !g.cutscene_active();
+        let with = other.filter(|_| ready).and_then(|m| {
+            self.config_rules.iter().find_map(|r| match r {
+                ConfigRule::ExternalGlb { target, paths, .. } if target.matches_model(m, viper::EntityKind::Ped, None) => Some((m, paths.first()?.clone())),
+                _ => None,
+            })
+        });
+        let FrontendState { cart, merchant, companion, .. } = self;
+        companion.tick(g, cart, merchant, with);
+    }
+
+    /// Whether the player is dressed for their mesh as this model.
+    fn dresses(&self, m: Model) -> bool {
+        self.play_as.is_some_and(|w| w.hash() == m.hash()) || self.has_own_model(m)
+    }
+
     /// Puts the `play_as` character in its model's default outfit once per ped.
     fn tick_play_as_dress(&mut self, g: &Game<'_>) {
-        let Some(want) = self.play_as else { return };
         let Ok(me) = g.player() else { return };
-        let (Ok(m), Ok(h)) = (me.entity().model(), me.entity().handle()) else { return };
-        if m.hash() != want.hash() || self.play_as_dressed == Some(h) || g.cutscene_active() {
+        let (Ok(want), Ok(h)) = (me.entity().model(), me.entity().handle()) else { return };
+        if !self.dresses(want) || self.play_as_dressed == Some(h) || g.cutscene_active() {
             return;
         }
         let now = viper_rt::sys::now_ms();
@@ -728,10 +778,9 @@ impl FrontendState {
 
     /// Whether the player is still being dressed for `play_as` (the mesh swap waits for it).
     fn play_as_dressing(&self, g: &Game<'_>) -> bool {
-        let Some(want) = self.play_as else { return false };
         let Ok(me) = g.player() else { return false };
         let (Ok(m), Ok(h)) = (me.entity().model(), me.entity().handle()) else { return false };
-        m.hash() == want.hash() && self.play_as_dressed != Some(h)
+        self.dresses(m) && self.play_as_dressed != Some(h)
     }
 
     /// While the player plays as another model, the game leaves their own ped standing beside
@@ -767,7 +816,7 @@ impl FrontendState {
         for p in g.peds().iter() {
             let e = p.entity();
             let Ok(h) = e.handle() else { continue };
-            if h == my_handle || self.parked.contains(&h) {
+            if h == my_handle || self.parked.contains(&h) || self.companion.is(h) {
                 continue;
             }
             // Only the two playable characters can be the player's own ped, standing right beside.
@@ -1590,32 +1639,29 @@ impl FrontendState {
             return self.native_swap.is_some();
         }
 
-        let (target, glb_path, scale, z_offset) = match self.config_rules.first() {
-            Some(ConfigRule::ExternalGlb { target, paths, opts })
-                if target.targets_peds() && !paths.is_empty() =>
-            {
-                (target.clone(), paths[0].clone(), opts.scale, opts.z_offset)
-            }
-            _ => {
-                if self.native_swap.is_some() {
-                    self.restore_native_swap(g);
-                }
-                return false;
-            }
-        };
-
         let Ok(me) = g.player() else {
             return false;
         };
         let Ok(cur_model) = me.model() else {
             return false;
         };
-        if !target.matches_model(cur_model, viper::EntityKind::Ped, None) {
+        // The rule for whoever is being played: each character can have a model of their own.
+        let rule = self.config_rules.iter().find_map(|r| match r {
+            ConfigRule::ExternalGlb { target, paths, opts }
+                if target.targets_peds()
+                    && !paths.is_empty()
+                    && target.matches_model(cur_model, viper::EntityKind::Ped, None) =>
+            {
+                Some((paths[0].clone(), opts.scale, opts.z_offset))
+            }
+            _ => None,
+        });
+        let Some((glb_path, scale, z_offset)) = rule else {
             if self.native_swap.is_some() {
                 self.restore_native_swap(g);
             }
             return false;
-        }
+        };
         let dh = viper::native_mesh::ped_draw_handler(&me);
         if dh == 0 {
             return false;
@@ -1649,6 +1695,10 @@ impl FrontendState {
                 }
                 swap.tick_texture(g);
                 swap.tick_flex(&me,viper_rt::sys::now_ms() as u64);
+                #[cfg(target_os = "linux")]
+                if driver::RECORD_MOTION.load(core::sync::atomic::Ordering::Relaxed) {
+                    driver::record_of(me.handle().map_or(0, |id| viper_rt::engine::entity_from_script_handle(id.0)));
+                }
                 return true;
             }
             self.restore_native_swap(g);
@@ -1662,7 +1712,7 @@ impl FrontendState {
         }
         // Dress the character again right before each install: a loaded save puts its own
         // outfit back on a ped the game may hand the same handle.
-        if self.play_as.is_some() && !self.play_as_redressed {
+        if (self.play_as.is_some() || self.dresses(cur_model)) && !self.play_as_redressed {
             self.play_as_dressed = None;
             self.play_as_dress = None;
             self.play_as_redressed = true;
@@ -1689,108 +1739,31 @@ impl FrontendState {
         }
 
         viper::log!("native_mesh: player is {} ({})", model_label(cur_model), cur_model);
-        let full = replace::resolve_glb_path(&glb_path);
-        let Ok(bytes) = model_file::read(&full, "native_mesh") else {
-            self.native_swap_failed_ped = Some(ped_ptr);
-            return false;
-        };
-        let mut asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
-            Ok(a) => a,
-            Err(e) => {
-                self.note_overlay(g, &glb_path, &alloc::format!("the file can't be read as a mesh ({e})"));
+        let look = match read_look(&glb_path) {
+            Ok(l) => l,
+            Err(why) => {
+                if let Some(why) = why {
+                    self.note_overlay(g, &glb_path, &why);
+                }
                 self.native_swap_failed_ped = Some(ped_ptr);
                 return false;
             }
         };
-        if !asset.has_skin_weights() {
-            asset.auto_skin_humanoid();
-        }
         self.native_tex_seq = self.native_tex_seq.wrapping_add(1);
         // Unique per load: a dictionary name that is still loaded (e.g. from a previous hot-reload
         // generation) is refused, which would leave the old texture bound.
         let tex_name = format!("viper_nm_{:x}_{}", viper_rt::sys::now_ms() & 0xFFFF_FFFF, self.native_tex_seq);
-        // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
-        let tex_path = match full.rfind('.') {
-            Some(i) => alloc::format!("{}.tex", &full[..i]),
-            None => alloc::format!("{full}.tex"),
-        };
-        let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
-        let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
-        // Hair rig next to the model (`<stem>.hair`, tools/full_detail.py): hair physics.
-        let hair_path = match full.rfind('.') {
-            Some(i) => alloc::format!("{}.hair", &full[..i]),
-            None => alloc::format!("{full}.hair"),
-        };
-        let hair_wide: Vec<u16> = hair_path.encode_utf16().collect();
-        let rig = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&hair_wide], ""), 4 * 1024 * 1024)
-            .and_then(|b| core::str::from_utf8(&b).ok().and_then(viper::hair_sim::HairRig::parse));
-        match &rig {
-            Some(r) => viper::log!("hair physics: rig '{hair_path}' with {} chains", r.chains.len()),
-            None => viper::dlog!("hair physics: no rig at '{hair_path}'"),
-        }
-        *viper::hair_sim::HAIR_RIG.lock() = rig;
-        // Face shapes next to the model (`<stem>.morph`, tools/full_detail.py): blink and mouth.
-        let morph_path = match full.rfind('.') {
-            Some(i) => alloc::format!("{}.morph", &full[..i]),
-            None => alloc::format!("{full}.morph"),
-        };
-        let morph_wide: Vec<u16> = morph_path.encode_utf16().collect();
-        let shapes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&morph_wide], ""), 8 * 1024 * 1024)
-            .and_then(|b| core::str::from_utf8(&b).ok().and_then(viper::face_morph::FaceShapes::parse));
-        match &shapes {
-            Some(f) => viper::log!("face animation: {} shapes from '{morph_path}'", f.shapes.len()),
-            None => viper::dlog!("face animation: no shapes at '{morph_path}'"),
-        }
-        *viper::face_morph::FACE_SHAPES.lock() = shapes;
-        let sidecar_baked = tex_bytes.as_ref().and_then(|b| {
-            if b.len() < 8 {
-                return None;
-            }
-            let w = u32::from_le_bytes(b[0..4].try_into().ok()?);
-            let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
-            (b.len() == 8 + (w as usize) * (h as usize) * 4).then(|| (w, h, &b[8..]))
-        });
-        let mut embedded_rgba: Option<(u32, u32, Vec<u8>)> = None;
-        if sidecar_baked.is_some() {
-            viper::dlog!("model-replacement: using baked texture {tex_path}");
-        } else if !asset.materials.is_empty() {
-            // No `<stem>.tex` sidecar: decode the embedded `.glb` base-color texture from the
-            // material that covers the most triangles so the model keeps its UVs and texture
-            // instead of falling back to a flat vertex-colour palette.
-            let mut mat_tris = alloc::vec![0usize; asset.materials.len()];
-            for &mi in &asset.triangle_materials {
-                if let Some(slot) = mat_tris.get_mut(mi as usize) {
-                    *slot += 1;
-                }
-            }
-            let mut order: Vec<usize> = (0..asset.materials.len())
-                .filter(|&mi| asset.materials[mi].base_color_image.is_some())
-                .collect();
-            order.sort_by(|&a, &b| mat_tris[b].cmp(&mat_tris[a]).then_with(|| a.cmp(&b)));
-            for mi in order {
-                if let Some(ref img) = asset.materials[mi].base_color_image {
-                    if let Some(dec) = tex_decode::decode_image_rgba8(&img.bytes) {
-                        let mut rgba = Vec::with_capacity(dec.pixels.len() * 4);
-                        for px in &dec.pixels {
-                            rgba.extend_from_slice(px);
-                        }
-                        viper::log!(
-                            "model-replacement: decoded embedded texture {}x{} (material #{mi}, {} tris) for native_mesh",
-                            dec.width,
-                            dec.height,
-                            mat_tris[mi]
-                        );
-                        embedded_rgba = Some((dec.width, dec.height, rgba));
-                        break;
-                    }
-                }
+        let (asset, baked) = (&look.asset, look.colours());
+        #[cfg(target_os = "linux")]
+        if viper::skin_slots::EXACT.load(core::sync::atomic::Ordering::Relaxed) {
+            if let Err(e) = driver::install() {
+                viper::log!("skin slots: no hook on the game's skinning ({e}): the older way is used");
             }
         }
-        let baked = sidecar_baked.or_else(|| embedded_rgba.as_ref().map(|(w, h, px)| (*w, *h, px.as_slice())));
         let installed = if viper::native_mesh::NATIVE_MULTI.load(core::sync::atomic::Ordering::Relaxed) {
-            viper::native_mesh::NativePedMeshSwap::install_multi(g, &me, &asset, &tex_name, baked)
+            viper::native_mesh::NativePedMeshSwap::install_multi(g, &me, asset, &tex_name, baked)
         } else {
-            viper::native_mesh::NativePedMeshSwap::install(g, &me, &asset, &tex_name, scale, z_offset, baked)
+            viper::native_mesh::NativePedMeshSwap::install(g, &me, asset, &tex_name, scale, z_offset, baked)
         };
         match installed {
             Some(swap) => {
@@ -2066,6 +2039,7 @@ pub fn register(m: &mut Mod) {
         veh: VehicleTest::default(),
         npcs: Default::default(),
         play_as: None,
+        play_as_begun: None,
         play_as_dressed: None,
         play_as_dress: None,
         play_as_redressed: false,
@@ -2108,6 +2082,10 @@ pub fn register(m: &mut Mod) {
         debug_cam: None,
         photo: photo::PhotoSession::default(),
         cart: horse_cart::HorseCart::default(),
+        merchant: merchant::Merchant::default(),
+        #[cfg(target_os = "linux")]
+        music: ride_music::Music::default(),
+        companion: companion::Companion::default(),
         debug_cam_lost: 0,
         using_fallback_renderer: false,
         overlay_rigged: false,
@@ -2257,6 +2235,18 @@ pub fn register(m: &mut Mod) {
             s.tick_body(g, dt);
             let seen = core::mem::take(&mut s.veh.seen_draws);
             s.cart.tick(g, dt, seen);
+            let FrontendState { cart, merchant, .. } = &mut *s;
+            merchant.tick(g, cart);
+            #[cfg(target_os = "linux")]
+            {
+                let riding = s.cart.is_out() && s.cart.bench(g).is_some_and(|b| b.driven);
+                let paid = core::mem::take(&mut s.merchant.paid);
+                s.music.tick(riding);
+                if paid {
+                    s.music.coin();
+                }
+            }
+            s.tick_companion(g);
             s.tick_debug_camera(g);
             if s.debug_cam_mode == 0 {
                 s.photo.tick(g, dt);
@@ -2279,6 +2269,10 @@ pub fn register(m: &mut Mod) {
         s.debug_cam_mode = 0;
         s.tick_debug_camera(g);
         s.photo.release(g);
+        s.companion.remove(g);
+        s.merchant.remove(g);
+        #[cfg(target_os = "linux")]
+        s.music.end();
         s.cart.remove(g);
         s.restore_native_swap(g);
         s.veh.restore_all();
@@ -2297,6 +2291,7 @@ pub fn register(m: &mut Mod) {
     });
 
     m.menu(Key::F8, ReplaceMenu::new(shared.clone()));
+    m.named_menu("merchant", Key::T, merchant::TradeMenu::new(shared.clone()));
 
     let st = shared.clone();
     m.unbound_action("toggle", move |g| {
@@ -3826,6 +3821,114 @@ fn parse_target_token(s: &str) -> Option<Target> {
     parse_model_token(s).map(Target::Model)
 }
 
+/// A model read from its file, with the colours that go on it.
+struct Look {
+    asset: viper::glb::GlbAsset,
+    /// Width, height, and the bytes with where in them the pixels (RGBA8) start.
+    tex: Option<(u32, u32, Vec<u8>, usize)>,
+}
+
+impl Look {
+    fn colours(&self) -> Option<(u32, u32, &[u8])> {
+        self.tex.as_ref().map(|(w, h, b, at)| (*w, *h, &b[*at..]))
+    }
+}
+
+/// Reads a model and what lies next to it. Its hair and face are kept for the next install. The error
+/// says why the file can't be used; None if it isn't there.
+fn read_look(glb_path: &str) -> core::result::Result<Look, Option<String>> {
+    let full = replace::resolve_glb_path(glb_path);
+    let Ok(bytes) = model_file::read(&full, "native_mesh") else {
+        return Err(None);
+    };
+    let mut asset = match viper::glb::GlbAsset::from_bytes_with_coords(&bytes, viper::glb::CoordSystem::GltfYUp) {
+        Ok(a) => a,
+        Err(e) => return Err(Some(alloc::format!("the file can't be read as a mesh ({e})"))),
+    };
+    if !asset.has_skin_weights() {
+        asset.auto_skin_humanoid();
+    }
+    // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
+    let tex_path = match full.rfind('.') {
+        Some(i) => alloc::format!("{}.tex", &full[..i]),
+        None => alloc::format!("{full}.tex"),
+    };
+    let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
+    let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
+    // Hair rig next to the model (`<stem>.hair`, tools/full_detail.py): hair physics.
+    let hair_path = match full.rfind('.') {
+        Some(i) => alloc::format!("{}.hair", &full[..i]),
+        None => alloc::format!("{full}.hair"),
+    };
+    let hair_wide: Vec<u16> = hair_path.encode_utf16().collect();
+    let rig = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&hair_wide], ""), 4 * 1024 * 1024)
+        .and_then(|b| core::str::from_utf8(&b).ok().and_then(viper::hair_sim::HairRig::parse));
+    match &rig {
+        Some(r) => viper::log!("hair physics: rig '{hair_path}' with {} chains", r.chains.len()),
+        None => viper::dlog!("hair physics: no rig at '{hair_path}'"),
+    }
+    *viper::hair_sim::HAIR_RIG.lock() = rig;
+    // Face shapes next to the model (`<stem>.morph`, tools/full_detail.py): blink and mouth.
+    let morph_path = match full.rfind('.') {
+        Some(i) => alloc::format!("{}.morph", &full[..i]),
+        None => alloc::format!("{full}.morph"),
+    };
+    let morph_wide: Vec<u16> = morph_path.encode_utf16().collect();
+    let shapes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&morph_wide], ""), 8 * 1024 * 1024)
+        .and_then(|b| core::str::from_utf8(&b).ok().and_then(viper::face_morph::FaceShapes::parse));
+    match &shapes {
+        Some(f) => viper::log!("face animation: {} shapes from '{morph_path}'", f.shapes.len()),
+        None => viper::dlog!("face animation: no shapes at '{morph_path}'"),
+    }
+    *viper::face_morph::FACE_SHAPES.lock() = shapes;
+    let sidecar = tex_bytes.and_then(|b| {
+        if b.len() < 8 {
+            return None;
+        }
+        let w = u32::from_le_bytes(b[0..4].try_into().ok()?);
+        let h = u32::from_le_bytes(b[4..8].try_into().ok()?);
+        (b.len() == 8 + (w as usize) * (h as usize) * 4).then_some((w, h, b, 8))
+    });
+    let mut embedded_rgba: Option<(u32, u32, Vec<u8>)> = None;
+    if sidecar.is_some() {
+        viper::dlog!("model-replacement: using baked texture {tex_path}");
+    } else if !asset.materials.is_empty() {
+        // No `<stem>.tex` sidecar: decode the embedded `.glb` base-color texture from the
+        // material that covers the most triangles so the model keeps its UVs and texture
+        // instead of falling back to a flat vertex-colour palette.
+        let mut mat_tris = alloc::vec![0usize; asset.materials.len()];
+        for &mi in &asset.triangle_materials {
+            if let Some(slot) = mat_tris.get_mut(mi as usize) {
+                *slot += 1;
+            }
+        }
+        let mut order: Vec<usize> = (0..asset.materials.len())
+            .filter(|&mi| asset.materials[mi].base_color_image.is_some())
+            .collect();
+        order.sort_by(|&a, &b| mat_tris[b].cmp(&mat_tris[a]).then_with(|| a.cmp(&b)));
+        for mi in order {
+            if let Some(ref img) = asset.materials[mi].base_color_image {
+                if let Some(dec) = tex_decode::decode_image_rgba8(&img.bytes) {
+                    let mut rgba = Vec::with_capacity(dec.pixels.len() * 4);
+                    for px in &dec.pixels {
+                        rgba.extend_from_slice(px);
+                    }
+                    viper::log!(
+                        "model-replacement: decoded embedded texture {}x{} (material #{mi}, {} tris) for native_mesh",
+                        dec.width,
+                        dec.height,
+                        mat_tris[mi]
+                    );
+                    embedded_rgba = Some((dec.width, dec.height, rgba));
+                    break;
+                }
+            }
+        }
+    }
+    let tex = sidecar.or_else(|| embedded_rgba.map(|(w, h, px)| (w, h, px, 0)));
+    Ok(Look { asset, tex })
+}
+
 /// Frames the character stays undrawn before and after a native mesh install (GPU frames in
 /// flight finish meanwhile).
 const INSTALL_HOLD_FRAMES: u32 = 8;
@@ -4128,6 +4231,11 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
             .map(|(_, v)| v.as_str())
     };
     s.cart.settings.read(|k| get(k).map(String::from));
+    #[cfg(target_os = "linux")]
+    {
+        s.music.volume = get("cart_music").and_then(|v| v.trim().parse().ok()).unwrap_or(0.35);
+    }
+    s.companion.wanted = get("cart_companion").map(|v| v.trim().trim_matches('"')) != Some("false");
     let get_bool = |name: &str| -> Option<bool> {
         match get(name)?.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Some(true),
@@ -4683,6 +4791,10 @@ fn apply_live_toml(s: &mut FrontendState, g: &Game<'_>, text: &str) {
         viper::native_mesh::HAIR_SWAY.store(sway, core::sync::atomic::Ordering::Relaxed);
         let v = get("hair_physics").map(|v| v.trim().trim_matches('"')).map_or(true, |v| v != "false" && v != "0");
         viper::hair_sim::HAIR_PHYSICS.store(v, core::sync::atomic::Ordering::Relaxed);
+        viper::skin_slots::EXACT.store(get_bool("skin_exact").unwrap_or(true), core::sync::atomic::Ordering::Relaxed);
+        viper::skin_slots::PHYSICS.store(get_bool("physics").unwrap_or(true), core::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        driver::RECORD_MOTION.store(get_bool("record_motion").unwrap_or(false), core::sync::atomic::Ordering::Relaxed);
         let v = get("native_room_scale").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
         viper::native_mesh::NATIVE_ROOM_SCALE.store(v.to_bits(), core::sync::atomic::Ordering::Relaxed);
     }

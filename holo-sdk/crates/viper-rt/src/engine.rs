@@ -82,6 +82,18 @@ pub unsafe fn entity_id(ent: usize) -> u32 {
     rd::<u32>(ent + entity::ID)
 }
 
+/// [`position`] to a small fraction of a millimetre anywhere on the map (the cells and the rest apart).
+///
+/// # Safety
+/// `ent` is a live entity.
+pub unsafe fn position_fine(ent: usize) -> [f64; 3] {
+    let b = ent + entity::POSITION;
+    let (x, y, z) = (rd::<f32>(b), rd::<f32>(b + 4), rd::<f32>(b + 8));
+    let (cx, cy) = (rd::<i16>(b + 12), rd::<i16>(b + 14));
+    let cell = entity::POSITION_CELL as f64;
+    [x as f64 + cell * cx as f64, y as f64 + cell * cy as f64, z as f64]
+}
+
 /// World position of an entity.
 ///
 /// # Safety

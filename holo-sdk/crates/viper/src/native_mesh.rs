@@ -1656,6 +1656,13 @@ pub fn bind_to_vertex_space(b: [f32; 3]) -> [f32; 3] {
     [b[2], b[1], b[0]]
 }
 
+/// Bind object space -> the normals of the game's ped mesh buffers: as it is. The game exchanges X and Z back
+/// for places only (`unpackPos64` in PengVIn's `ped_skinning.comp`); the packed normals it takes as they come.
+#[inline]
+pub fn bind_to_vertex_normal(n: [f32; 3]) -> [f32; 3] {
+    n
+}
+
 /// For each skeleton bone in `targets`, picks the closest usable entry of `palette` (bone IDs):
 /// the bone itself, else its nearest descendant (roll/helper bones), else its nearest ancestor.
 /// Returns palette indices and the summed cost (0 = all exact).
@@ -2300,6 +2307,19 @@ pub unsafe fn create_sga_buffer_from_template(
     Some(buf)
 }
 
+/// `*(render data + this)`: where each part's bone tables begin, see `NativePedMeshSwap::far_tables`.
+const RD_TABLE_STARTS: usize = 0xA0;
+/// How many of the skeleton's bones each of the four levels needs (`u32`s).
+const RD_BONE_COUNTS: usize = 0xB8;
+
+/// What stood there: the four beginnings of one part.
+struct FarStarts {
+    rd: usize,
+    table: usize,
+    at: usize,
+    was: [u16; 4],
+}
+
 #[derive(Clone, Debug)]
 struct SavedCompLods {
     // The compact source list owns each material separately. Redirect only HD
@@ -2314,6 +2334,17 @@ struct SavedCompLods {
     orig_sg_mid: usize,
     orig_drw_low: usize,
     orig_sg_low: usize,
+}
+
+/// The bodies for a distance in an outfit's source list: `to` as well. The game draws from its frame's copy
+/// of that list, made before the mod's own frame, so what is put right there comes too late. The materials
+/// stay the list's own (it frees them); they carry our textures.
+unsafe fn far_bodies(entry: usize, to: usize) {
+    for off in [nm::COMP_DRW_MID, nm::COMP_DRW_LOW] {
+        if rd::<usize>(entry + off) != 0 {
+            wr::<usize>(entry + off, to);
+        }
+    }
 }
 
 /// Asks the Holo runtime (`vodka.exe`'s `HoloRefreshV1`) to copy title memory at `gpu` again
@@ -2375,18 +2406,50 @@ unsafe fn player_mesh(drw:usize,model:usize,gd:&GeometryDesc,vcl:usize,built:&Bu
     unsafe{private_mesh(drw,model,0,false,gd.vb,gd.meshlet_buf,vcl,built,md,hdr)}
 }
 
-/// Title memory handed to private meshes: (the copied drawable it belongs to, address, length, memory
-/// flags); 0 for the owner once that is gone. The game has no call to give it back, so the next mesh
-/// of the same size takes it.
-static PRIVATE_MEMORY: viper_rt::sys::Mutex<Vec<(usize, usize, usize, u64)>> = viper_rt::sys::Mutex::new(Vec::new());
+/// A piece of the game's memory handed to private meshes. The game has no call to give it back, its pool
+/// is small, and asking for more than is left ends the game: pieces go back here and are used again.
+struct Piece {
+    /// The copied drawable it belongs to; 0 once that is gone.
+    owner: usize,
+    at: usize,
+    /// How much it holds, and its memory flags.
+    room: usize,
+    flags: u64,
+    /// The game's own buffer whose view record the piece uses.
+    backing: usize,
+    /// When it came back (ms).
+    since: u64,
+}
+
+static PRIVATE_MEMORY: viper_rt::sys::Mutex<Vec<Piece>> = viper_rt::sys::Mutex::new(Vec::new());
+/// Frames that still draw a mesh are done with it after this long (ms).
+const PIECE_REST: u64 = 500;
+/// The most this library takes from the game's pool. (A character is about 4 MB, a wagon 7.)
+const PIECES_MAX: usize = 26 << 20;
 
 /// `copy` (from [`private_mesh`]) isn't drawn any more: its buffers may be used again.
 pub(crate) fn release_private(copy: usize) {
-    for m in PRIVATE_MEMORY.lock().iter_mut() {
-        if m.0 == copy {
-            m.0 = 0;
-        }
+    for m in PRIVATE_MEMORY.lock().iter_mut().filter(|m| copy != 0 && m.owner == copy) {
+        m.owner = 0;
+        m.since = viper_rt::sys::now_ms();
     }
+}
+
+/// The size of piece to take for `len` bytes: only a few sizes, so that any outfit fits where another was.
+fn piece_room(len: usize) -> usize {
+    const SIZES: [usize; 8] = [128 << 10, 384 << 10, 1 << 20, 5 << 19, 4 << 20, 6 << 20, 10 << 20, 16 << 20];
+    SIZES.into_iter().find(|&s| s >= len).unwrap_or(len)
+}
+
+/// A rested piece for `len` bytes, now `owner`'s: (address, backing buffer, how much it holds).
+fn piece_again(owner: usize, len: usize, flags: u64) -> Option<(usize, usize, usize)> {
+    let mut p = PRIVATE_MEMORY.lock();
+    let now = viper_rt::sys::now_ms();
+    let m = p.iter_mut()
+        .filter(|m| m.owner == 0 && m.flags == flags && m.room >= len && m.room <= 3 * len.max(64 << 10) && now.saturating_sub(m.since) >= PIECE_REST)
+        .min_by_key(|m| m.room)?;
+    m.owner = owner;
+    Some((m.at, m.backing, m.room))
 }
 
 /// Copies `drw` down to LOD0 model 0's geometry 0 into session-owned memory and gives the copy
@@ -2395,14 +2458,28 @@ pub(crate) fn release_private(copy: usize) {
 /// and meshlet buffer objects (the templates). Returns (copied drawable, copied model, new vertex
 /// buffer object). The original drawable is not touched: point its owner at the copy.
 pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool,vb_obj:usize,md_buf:usize,vcl:usize,built:&BuiltSoaVb,md:&[u8],hdr:u64)->Option<(usize,usize,usize)>{
+    // An outfit that has just loaded can lie in memory opened since the mappings were last read.
+    viper_rt::sys::invalidate_maps();
+    let dst=player_copy(drw,0x100)?;
+    let made=private_mesh_in(dst,drw,model,gi,keep_slots,vb_obj,md_buf,vcl,built,md,hdr);
+    if made.is_none() {release_private(dst);}
+    made
+}
+unsafe fn private_mesh_in(dst:usize,drw:usize,model:usize,gi:usize,keep_slots:bool,vb_obj:usize,md_buf:usize,vcl:usize,built:&BuiltSoaVb,md:&[u8],hdr:u64)->Option<(usize,usize,usize)>{
     let link=|p:usize,off:usize,len:usize|->Option<usize>{
         let child=player_copy(rd_chk::<usize>(p+off)?,len)?;
         wr::<usize>(p+off,child);Some(child)
     };
-    // An outfit that has just loaded can lie in memory opened since the mappings were last read.
-    viper_rt::sys::invalidate_maps();
-    let dst=player_copy(drw,0x100)?;
     let lod=link(dst,nm::DRAWABLE_LODS,0x20)?;
+    if !keep_slots {
+        // The simpler bodies for a distance, inside the same drawable: the new mesh there too.
+        for k in 1..4 {
+            if rd::<usize>(dst+nm::DRAWABLE_LODS+k*8)!=0 {
+                wr::<usize>(dst+nm::DRAWABLE_LODS+k*8,lod);
+                wr::<u32>(dst+nm::DRAWABLE_BUCKET_MASKS+k*4,rd::<u32>(dst+nm::DRAWABLE_BUCKET_MASKS));
+            }
+        }
+    }
     // keep_slots: every model and geometry slot stays (some of the renderer's loops walk the
     // arrays by their own masks, not the counts); the others are copies with nothing to draw.
     let model_count=if keep_slots{rd_chk::<u16>(lod+nm::LOD_COUNT)?.max(1) as usize}else{1};
@@ -2469,24 +2546,41 @@ pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool
         }
         let mut bytes=alloc::vec![0u8;len];
         bytes[..data.len()].copy_from_slice(data);
-        let Some(backing)=create_sga_buffer_from_template(template,&bytes,4) else {
-            crate::log!("native_mesh: the game made no buffer of {len} bytes");
-            return None;
+        let titled=rd::<usize>(template+nm::SGA_BUF_D3D_RES)==0 || template==vb_obj;
+        let flags=rd::<u16>(template+nm::SGA_BUF_TYPE_FMT) as u64;
+        // A wagon's body stays as it is while it is out: its pieces are cut to size.
+        let room=if keep_slots {len} else {piece_room(len)};
+        let used=if titled {piece_again(dst,len,flags&31)} else {None};
+        if titled && used.is_none() {
+            let taken:usize=PRIVATE_MEMORY.lock().iter().map(|m|m.room).sum();
+            if taken+room>PIECES_MAX {
+                crate::log!("native_mesh: no memory of the game's for {room} bytes more, {taken} in use: not asked for");
+                return None;
+            }
+        }
+        let backing=match used {
+            Some((_,b,_))=>b,
+            None=>match create_sga_buffer_from_template(template,&bytes,4) {
+                Some(b)=>b,
+                None=>{
+                    crate::log!("native_mesh: the game made no buffer of {len} bytes");
+                    return None;
+                }
+            },
         };
         // The ray tracing builder reads packed index headers on the CPU.
         // A dynamic SGA buffer is GPU-owned on this runtime. Keep a private,
         // immutable title allocation for the index data so both sides see it.
-        let obj=if rd::<usize>(template+nm::SGA_BUF_D3D_RES)==0 || template==vb_obj {
+        // A piece always goes by its full size. The renderer can still hold an earlier view of the same
+        // memory, and one that is too short cuts off the end of a bigger outfit: after a change from the
+        // dress to the travelling clothes half of her flickered in and out.
+        let len=if titled {used.map_or(room,|u|u.2)} else {len};
+        let obj=if titled {
             // xmem_alloc_gpu_memory from this build's larp-game layout.
-            // The write-combined allocation and its private view live for this session.
+            // The write-combined allocation lives for this session: see `Piece`.
             type Allocate=unsafe extern "win64" fn(u64,u64,u64,u64)->usize;
             let allocate:Allocate=core::mem::transmute(game_addr(0x0247_4690));
-            let flags=rd::<u16>(template+nm::SGA_BUF_TYPE_FMT) as u64;
-            let used={
-                let mut p=PRIVATE_MEMORY.lock();
-                p.iter_mut().find(|m|m.0==0 && m.2==len && m.3==flags&31).map(|m|{m.0=dst;m.1})
-            };
-            let data_ptr=used.unwrap_or_else(||allocate((flags>>3)&3,flags&3,len as u64,256));
+            let data_ptr=used.map(|u|u.0).unwrap_or_else(||allocate((flags>>3)&3,flags&3,room as u64,256));
             // The game may just have opened this memory: a list of mappings from before says it's closed.
             viper_rt::sys::invalidate_maps();
             if !plausible(data_ptr) || data_ptr>>40!=0 || !crate::native_vehicle::is_writable(data_ptr,len){
@@ -2494,8 +2588,9 @@ pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool
                     crate::native_vehicle::is_writable(data_ptr,16), crate::native_vehicle::is_writable(data_ptr+len-16,16));
                 return None;
             }
-            if used.is_none() {PRIVATE_MEMORY.lock().push((dst,data_ptr,len,flags&31));}
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr as *mut u8,len);
+            if used.is_none() {PRIVATE_MEMORY.lock().push(Piece{owner:dst,at:data_ptr,room,flags:flags&31,backing,since:0});}
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr as *mut u8,bytes.len());
+            core::ptr::write_bytes((data_ptr+bytes.len()) as *mut u8,0,len-bytes.len());
             let copy=player_copy(template,0x40)?;
             let view=player_copy(rd::<usize>(template+nm::SGA_BUF_VIEW),0x20)?;
             let owned=rd::<usize>(backing+nm::SGA_BUF_VIEW);
@@ -2506,7 +2601,7 @@ pub(crate) unsafe fn private_mesh(drw:usize,model:usize,gi:usize,keep_slots:bool
             wr::<usize>(copy+nm::SGA_BUF_D3D_RES,0);wr::<usize>(copy+nm::SGA_BUF_CPU_PTR,data_ptr);
             wr::<usize>(copy+nm::SGA_BUF_GPU_ADDR,data_ptr);
             if len!=orig_len {wr::<u32>(copy+nm::SGA_BUF_ELEM_COUNT,(len/4) as u32);}
-            crate::log!("Holo private title buffer {len} bytes, private CPU/GPU address {data_ptr:#x}");
+            crate::log!("Holo private title buffer {len} bytes, private CPU/GPU address {data_ptr:#x} ({})",if used.is_some() {"used again"} else {"new"});
             copy
         } else {backing};
         let rec=|buffer:usize|->Option<usize>{
@@ -2689,6 +2784,8 @@ pub struct NativePedMeshSwap {
     new_vb_sga_buf: usize,
     #[allow(dead_code)]
     new_md_sga_buf: usize,
+    /// It needs a white surface map (see [`NATIVE_MATTE`], which is only about the last install).
+    matte: bool,
     pending_tex: Option<RuntimeTexture>,
     /// Flat normal map and neutral specular map replacing the host's (skin/cloth detail).
     pending_aux: [Option<RuntimeTexture>; 2],
@@ -2706,6 +2803,12 @@ pub struct NativePedMeshSwap {
     reasserts: u32,
     /// The ped entity (its outfit rows name the textures each piece is really drawn with).
     entity: usize,
+    /// The skeleton whose matrices are ours (0: none), see `skin_slots`.
+    skin_skel: usize,
+    /// The far bodies' places in the outfit's bone table that lead to the near one's, see `far_tables`.
+    far_starts: Vec<FarStarts>,
+    /// Likewise the bones per level: (render data, its table, what stood there).
+    far_counts: Vec<(usize, usize, [u32; 4])>,
 }
 
 /// The rows of what `entity` (a ped) wears: entity+0x28 -> D; D+0x300 and D+0x5C0 each point at
@@ -3062,6 +3165,10 @@ pub static NATIVE_SHARED_DETAIL_FLAT: core::sync::atomic::AtomicU32 = core::sync
 /// Lower parts 12/13 (toml `native_lower_mirror`): 0 off, 1 log which channel each shader input
 /// slot reads (torso vs part), 2 also point every slot at the channel the torso reads there.
 pub static NATIVE_LOWER_MIRROR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// toml `native_surface` ("r,g,b"): the surface map (sampler 0xC1C01CC4) of a two-part mesh, as RGBA. Red
+/// lets light shine through as through skin (hair and sleeves glowed red against the sun) and gives gloss;
+/// green is roughness: green alone is matte cloth.
+pub static NATIVE_SURFACE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x00FF_00FF);
 /// toml `native_room_scale` (f32 bits; default 1.0): how much more room than the host part's own
 /// buffers the private geometry may take. Above 1, the private (player-owned) buffers are made
 /// bigger than the original's, and a model other than the stock Holo layout may use them.
@@ -3092,6 +3199,9 @@ pub static NATIVE_MULTI: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// Extra shader texture variables (toml `native_extra_tex`, comma list of hashes) that get the
 /// model's colour texture too: skin shaders sample detail layers (stubble, body hair) through
 /// other variables, which would otherwise keep the original character's maps.
+/// The mesh is on a plain pair of skin parts (Jason's): their surface map gets white too.
+pub static NATIVE_MATTE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Host samplers given a plain white texture (toml `native_white_tex`, hashes): maps of the original
 /// character's (occlusion, detail) that would otherwise be read at the new model's UVs.
 pub static NATIVE_WHITE_TEX: [core::sync::atomic::AtomicU32; 8] = [const { core::sync::atomic::AtomicU32::new(0) }; 8];
@@ -3497,7 +3607,7 @@ impl NativePedMeshSwap {
         let n = asset.positions.len();
         let vs: Vec<[f32; 3]> = asset.positions.iter().map(|&p| bind_to_vertex_space(map.apply(p))).collect();
         let nvs: Vec<[f32; 3]> = (0..n)
-            .map(|i| bind_to_vertex_space(map.apply_dir(asset.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]))))
+            .map(|i| bind_to_vertex_normal(map.apply_dir(asset.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]))))
             .collect();
         let pidx: Vec<[u16; 4]> = (0..n)
             .map(|i| {
@@ -3781,20 +3891,10 @@ impl NativePedMeshSwap {
         for _ in 0..16 {
             pixels.extend_from_slice(&rgba);
         }
-        let solid = |name: &str, px: [u8; 4]| -> Option<RuntimeTexture> {
-            let mut v = Vec::with_capacity(64);
-            for _ in 0..16 {
-                v.extend_from_slice(&px);
-            }
-            g.create_texture(name, 4, 4, &v).ok()
-        };
         let pending_aux = if minimal {
             [None, None]
         } else {
-            [
-                solid(&alloc::format!("{tex_name}_n"), [128, 128, 255, 255]),
-                solid(&alloc::format!("{tex_name}_s"), [40, 40, 40, 255]),
-            ]
+            [g.plain_texture([128, 128, 255, 255], 4), g.plain_texture([40, 40, 40, 255], 4)]
         };
         let pending_tex = if minimal {
             None
@@ -3859,7 +3959,11 @@ impl NativePedMeshSwap {
             neutral_swaps: Vec::new(),
             our_view: None,
             reasserts: 0,
+            matte: NATIVE_MATTE.load(core::sync::atomic::Ordering::Relaxed),
             entity: ped.entity().live().unwrap_or(0),
+            skin_skel: 0,
+            far_starts: Vec::new(),
+            far_counts: Vec::new(),
         })
     }
 
@@ -4097,6 +4201,19 @@ impl NativePedMeshSwap {
             .iter()
             .map(|c| (c.idx, c.cost.clone(), (unsafe { rd::<u32>(c.vcl + nm::VCL_VERT_COUNT) } >> 10) as f32))
             .collect();
+        // Two skin parts carry the private mesh. Lucia's are 7 (legs) and 8 (body), helped by her
+        // clothes' parts; Jason wears none of those, and his body is 7 and his legs 8.
+        let has = |i: usize| cands.iter().any(|c| c.idx == i);
+        let lucia_parts = [1, 5, 7, 8, 12, 13].iter().all(|i| has(*i));
+        let plain_pair: Option<(usize, usize)> = if !lucia_parts && room_scale() > 1.0 && has(7) && has(8) {
+            let j = asset.joint_names.iter().position(|n| n.eq_ignore_ascii_case("L_Calf"));
+            let cost = |i: usize| snap.iter().find(|s| s.0 == i).and_then(|s| j.and_then(|j| s.1.get(j).copied())).unwrap_or(1e9);
+            Some(if cost(8) < cost(7) { (8, 7) } else { (7, 8) })
+        } else {
+            None
+        };
+        let body_part = plain_pair.map_or(8, |p| p.1);
+        NATIVE_MATTE.store(plain_pair.is_some(), core::sync::atomic::Ordering::Relaxed);
         let part_for_bone = |name: &str| -> Option<usize> {
             let j = asset.joint_names.iter().position(|n| n.eq_ignore_ascii_case(name.trim()))?;
             let max_room = snap.iter().map(|s| s.2).fold(1.0f32, f32::max);
@@ -4137,6 +4254,9 @@ impl NativePedMeshSwap {
                     if let Some(ci) = part_for_bone(b) {
                         face_ci = Some(ci);
                     }
+                }
+                if plain_pair.is_some() {
+                    face_ci = cands.iter().position(|c| c.idx == body_part);
                 }
             }
         }
@@ -4183,7 +4303,7 @@ impl NativePedMeshSwap {
                     continue;
                 }
                 let cost = c.cost.get(j).copied().unwrap_or(0.0);
-                let upper = c.idx == 8 && matches!(asset.joint_names[j].as_str(), "L_UpperArm" | "R_UpperArm");
+                let upper = c.idx == body_part && matches!(asset.joint_names[j].as_str(), "L_UpperArm" | "R_UpperArm");
                 if !(cost > 0.0 && (cost <= 1.25 || upper)) {
                     continue;
                 }
@@ -4431,9 +4551,33 @@ impl NativePedMeshSwap {
             crate::log!("native_mesh: joint costs {}", costs.join(" "));
         }
 
+        // With matrices of our own, the slots keep what the game loaded: every joint is exact anyway.
+        // (Which part draws what is still decided as before, by the costs.)
+        let own_matrices = crate::skin_slots::EXACT.load(core::sync::atomic::Ordering::Relaxed)
+            && crate::skin_slots::HOOKED.load(core::sync::atomic::Ordering::Relaxed)
+            && multi_own_pal.is_none() && allowed == 0 && room_scale() > 1.0;
+        if own_matrices {
+            exact_pals.clear();
+            slot_fix.clear();
+            slot_shift.clear();
+        }
+
         // Match the same original helper IDs used by the animated leg parts. A spare
         // palette change cannot make an unrelated helper follow a leg on this runtime.
-        let motion_pair=if (asset.indices.len()==15745*3 || room_scale()>1.0) && NATIVE_SPARE_SLOTS.load(core::sync::atomic::Ordering::Relaxed)==34 && [1,5,7,8,12,13].iter().all(|i|cands.iter().any(|c|c.idx==*i)) {
+        let motion_pair=if let Some((l,b))=plain_pair {
+            let leg=cands.iter().position(|c|c.idx==l)?;
+            let body=cands.iter().position(|c|c.idx==b)?;
+            crate::log!("native_mesh: legs on comp[{l}], body on comp[{b}]");
+            for (j,name) in asset.joint_names.iter().enumerate() {
+                if !recognised.get(j).copied().unwrap_or(false) {continue;}
+                for ci in [leg,body] {
+                    let c=&cands[ci];
+                    let k=c.map[j] as usize;
+                    crate::log!("Motion link {} {} actual={:x} k={k} cost={:.1}",c.idx,name,model_palette(c.model).get(k).copied().unwrap_or(0),c.cost[j]);
+                }
+            }
+            Some((leg,body))
+        } else if (asset.indices.len()==15745*3 || room_scale()>1.0) && NATIVE_SPARE_SLOTS.load(core::sync::atomic::Ordering::Relaxed)==34 && [1,5,7,8,12,13].iter().all(|i|cands.iter().any(|c|c.idx==*i)) {
             let leg=cands.iter().position(|c|c.idx==7)?;
             let body=cands.iter().position(|c|c.idx==8)?;
             let mut matched=true;
@@ -4814,14 +4958,14 @@ impl NativePedMeshSwap {
             return None;
         }
         let nvs: Vec<[f32; 3]> =
-            (0..n).map(|i| bind_to_vertex_space(repose_vec(i, map.apply_dir(asset.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])), true))).collect();
+            (0..n).map(|i| bind_to_vertex_normal(repose_vec(i, map.apply_dir(asset.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0])), true))).collect();
         // Forearms: no part has the forearm bone, only an elbow helper that turns about half as
         // far, so a bent arm left the hand (on its exact bone) floating off the sleeve. Along the
         // forearm each vertex's forearm weight is shared with the hand by how far toward the
         // wrist it is, so the sleeve reaches the hand whatever the elbow does.
         let jidx = |name: &str| asset.joint_names.iter().position(|n| n.eq_ignore_ascii_case(name));
         let mut forearm_blend: Vec<(usize, usize, [f32; 3], [f32; 3])> = Vec::new();
-        if NATIVE_FOREARM_BLEND.load(core::sync::atomic::Ordering::Relaxed) {
+        if NATIVE_FOREARM_BLEND.load(core::sync::atomic::Ordering::Relaxed) && !own_matrices {
             for (fa, hd) in [("L_Forearm", "L_Hand"), ("R_Forearm", "R_Hand")] {
                 let (Some(f), Some(h)) = (jidx(fa), jidx(hd)) else { continue };
                 let inexact = cands.iter().all(|c| c.cost.get(f).copied().unwrap_or(0.0) > 0.0);
@@ -4871,6 +5015,68 @@ impl NativePedMeshSwap {
             }
             wsorted.push((ws, js));
         }
+        // Every vertex' bones as `skin_slots` moves them: exact ones, in-between ones, chains.
+        let mut sources: Vec<crate::skin_slots::Source> = Vec::new();
+        let mut spread: Vec<([f32; 4], [u16; 4])> = Vec::new();
+        let mut skin_chains = None;
+        let mut skin_joints = Vec::new();
+        let mut limbs = crate::skin_slots::Limbs { arms: [None; 2], legs: [None; 2], hips: None };
+        if own_matrices {
+            use crate::skin_slots::{self as ss, Source};
+            let bone = |name: &str| jidx(name).filter(|&j| recognised.get(j).copied().unwrap_or(false)).and_then(|j| targets.get(j).copied().flatten());
+            for (i, s) in ["L", "R"].iter().enumerate() {
+                let b = |n: &str| bone(&alloc::format!("{s}_{n}"));
+                limbs.arms[i] = (|| Some([b("Clavicle")?, b("UpperArm")?, b("Forearm")?, b("Hand")?]))();
+                limbs.legs[i] = (|| Some([b("Thigh")?, b("Calf")?]))();
+            }
+            limbs.hips = bone("Hips");
+            let place = |j: usize| -> [f32; 3] {
+                repose.get(j).copied().flatten().map(|x| x.2).unwrap_or_else(|| map.apply(gjoints.get(j).copied().unwrap_or([0.0; 3])))
+            };
+            let chains = ss::chains(&asset.joint_names, &asset.joint_parents, place, |j| targets.get(j).copied().flatten(), bone("Spine3"));
+            let root = limbs.hips.or_else(|| targets.iter().copied().flatten().next()).unwrap_or(0);
+            let named = |n: &str| skeleton_bone_index(skel, joaat_lower(n)).filter(|&i| i >= 0).map(|i| i as usize);
+            let (joints, joint_of) = ss::fingers(&asset.joint_names, &asset.joint_parents, named, |j| {
+                // Where the vertices of the joint are put: re-posed, and moved along with the wrist.
+                let (p, d) = (place(j), joint_delta.get(j).copied().flatten().unwrap_or([0.0; 3]));
+                core::array::from_fn(|i| p[i] + d[i])
+            }, |j| (0..n).filter(|&i| (0..4).any(|k| wsorted[i].1[k] as usize == j && wsorted[i].0[k] > 0.7)).map(|i| bind_to_vertex_space(vs[i])).collect());
+            let of: Vec<Source> = (0..nj).map(|j| match (chains.of_joint[j], joint_of[j]) {
+                (Some((chain, seg)), _) => Source::Chain { chain, seg, anchor: chains.anchors[chains.defs[chain].anchor] },
+                (_, Some(k)) => Source::Joint(k),
+                _ => Source::Bone(targets.get(j).copied().flatten().unwrap_or(root)),
+            }).collect();
+            skin_joints = joints;
+            let at = |b: usize| binds.get(b).copied().flatten();
+            for i in 0..n {
+                let (ws, js) = wsorted[i];
+                let mut from: Vec<(Source, f32)> = Vec::new();
+                for k in 0..4 {
+                    if ws[k] > 0.0 {
+                        let s = of.get(js[k] as usize).copied().unwrap_or(Source::Bone(root));
+                        match from.iter_mut().find(|e| e.0 == s) {
+                            Some(e) => e.1 += ws[k],
+                            None => from.push((s, ws[k])),
+                        }
+                    }
+                }
+                let (mut w, mut idx) = ([0.0f32; 4], [0u16; 4]);
+                for (k, (s, x)) in ss::spread(&from, &limbs, bind_to_vertex_space(vs[i]), &at).into_iter().enumerate() {
+                    w[k] = x;
+                    idx[k] = sources.iter().position(|y| *y == s).unwrap_or_else(|| {
+                        sources.push(s);
+                        sources.len() - 1
+                    }) as u16;
+                }
+                for k in 1..4 {
+                    if w[k] == 0.0 { idx[k] = idx[0]; }
+                }
+                spread.push((w, idx));
+            }
+            crate::log!("skin slots: {} bones of ours, {} of them in {} chains, {} in the fingers", sources.len(), sources.iter().filter(|s| matches!(s, Source::Chain { .. })).count(), chains.defs.len(), sources.iter().filter(|s| matches!(s, Source::Joint(_))).count());
+            skin_chains = Some(chains);
+        }
+        let mut skin_parts: Vec<crate::skin_slots::Part> = Vec::new();
         // A baked or caller-shared texture goes with the .glb's own UVs; only without one do the
         // UVs index a palette of its vertex colours.
         let palette = (baked.is_none() && shared.is_none() && !asset.colors.is_empty()).then(|| build_color_palette(&asset.colors));
@@ -5024,11 +5230,27 @@ impl NativePedMeshSwap {
                 let b: Vec<String> = cands.iter().zip(&budget).map(|(c, b)| alloc::format!("comp[{}]={}", c.idx, b)).collect();
                 crate::log!("native_mesh: room (tris) {} for {} tris", b.join(" "), tri_count);
             }
-            let Some(tri_host) = assign_groups(&groups, &group_cost, &budget, tri_count) else {
+            let assigned = if let (Some(_), Some((leg, body))) = (plain_pair, motion_pair) {
+                // Each triangle goes where its bones are matched best; a tie follows its main bone.
+                let below = ["Hips", "L_Thigh", "R_Thigh", "L_Calf", "R_Calf", "L_Foot", "R_Foot", "L_Toe", "R_Toe"];
+                Some(asset.indices.chunks_exact(3).map(|t| {
+                    let worst = |ci: usize| t.iter().flat_map(|&v| {
+                        let (ws, js) = wsorted[v as usize];
+                        (0..4).filter(move |&k| ws[k] > 0.02).map(move |k| js[k] as usize)
+                    }).map(|j| cands[ci].cost.get(j).copied().unwrap_or(1e9)).fold(0.0f32, f32::max);
+                    let (l, b) = (worst(leg), worst(body));
+                    let main = wsorted[t[0] as usize].1[0] as usize;
+                    let low = asset.joint_names.get(main).is_some_and(|n| below.contains(&n.as_str()));
+                    if l < b || (l == b && low) { leg } else { body }
+                }).collect::<Vec<usize>>())
+            } else {
+                assign_groups(&groups, &group_cost, &budget, tri_count)
+            };
+            let Some(tri_host) = assigned else {
                 break;
             };
             let mut tri_host=tri_host;
-            if let Some((leg,body))=motion_pair {
+            if let (None,Some((leg,body)))=(plain_pair,motion_pair) {
                 if _attempt<6 && [1,5,7,8].iter().all(|idx|tri_host.iter().any(|&ci|cands[ci].idx==*idx)){
                     // Fit the waist first, then split only if the exact buffer checks fail.
                     let mut belt:Vec<usize>=tri_host.iter().enumerate().filter_map(|(i,&ci)|(cands[ci].idx==1).then_some(i)).collect();
@@ -5076,7 +5298,36 @@ impl NativePedMeshSwap {
                 }
             }
             built_parts.clear();
-            let helper_sample = if motion_pair.is_some() && NATIVE_HELPER_WEIGHTS.load(core::sync::atomic::Ordering::Relaxed) {
+            // Slots for this split: each part's own joints, no bone used twice.
+            let mut slot_of: Vec<(usize, Vec<(crate::skin_slots::Source, u16)>)> = Vec::new();
+            if own_matrices {
+                let wanted: Vec<(usize, Vec<u16>, Vec<crate::skin_slots::Source>)> = cands.iter().enumerate().filter_map(|(ci, c)| {
+                    let mut used = alloc::vec![false; sources.len()];
+                    for (t, _) in asset.indices.chunks_exact(3).zip(&tri_host).filter(|(_, &h)| h == ci) {
+                        for &v in t {
+                            let (w, idx) = spread[v as usize];
+                            for k in 0..4 { if w[k] > 0.0 { used[idx[k] as usize] = true; } }
+                        }
+                    }
+                    let list: Vec<_> = sources.iter().zip(&used).filter(|x| *x.1).map(|x| *x.0).collect();
+                    let bones = model_palette(c.model).iter().map(|&id| skeleton_bone_index(skel, id).unwrap_or(-1) as u16).collect();
+                    (!list.is_empty()).then_some((ci, bones, list))
+                }).collect();
+                let keep: Vec<u16> = targets.iter().flatten().map(|&b| b as u16).collect();
+                match crate::skin_slots::assign(&wanted, &keep) {
+                    Ok(a) => slot_of = a,
+                    Err(short) => {
+                        let l: Vec<String> = wanted.iter().map(|w| alloc::format!("comp[{}] wants {} of {}", cands[w.0].idx, w.2.len(), w.1.len())).collect();
+                        set_install_note(alloc::format!("{short} of her bones have no slot in this outfit ({})", l.join(", ")));
+                        return None;
+                    }
+                }
+                skin_parts = slot_of.iter().map(|(ci, s)| {
+                    let bones = &wanted.iter().find(|w| w.0 == *ci).unwrap().1;
+                    crate::skin_slots::Part { idx: cands[*ci].idx, slots: s.iter().map(|(s, k)| (bones[*k as usize], *s)).collect(), places: alloc::vec![0; s.len()] }
+                }).collect();
+            }
+            let helper_sample = if !own_matrices && motion_pair.is_some() && NATIVE_HELPER_WEIGHTS.load(core::sync::atomic::Ordering::Relaxed) {
                 Some(HelperSample::from_parts(cands.iter().map(|c| {
                     let pal = exact_pals.iter().find(|e| e.0 == c.idx).map(|e| e.3.clone()).unwrap_or_else(|| model_palette(c.model));
                     (c.idx, c.gd.vdecl, c.gd.vb, c.gd.vb_gpu_addr, pal)
@@ -5145,7 +5396,7 @@ impl NativePedMeshSwap {
                     for (k, i) in order.iter().enumerate() {
                         let (w, js) = wsorted[sub(i)];
                         let vb = bind_to_vertex_space(p_vs[k]);
-                        let nb = bind_to_vertex_space(p_n[k]);
+                        let nb = p_n[k];
                         let mut dv = [0.0f32; 3];
                         let mut dn = [0.0f32; 3];
                         for s in 0..4 {
@@ -5165,22 +5416,31 @@ impl NativePedMeshSwap {
                         let nn = [nb[0] + dn[0], nb[1] + dn[1], nb[2] + dn[2]];
                         p_vs[k] = bind_to_vertex_space(nv);
                         let l = glb::sqrt_f32(nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).max(1e-6);
-                        p_n[k] = bind_to_vertex_space([nn[0] / l, nn[1] / l, nn[2] / l]);
+                        p_n[k] = [nn[0] / l, nn[1] / l, nn[2] / l];
                     }
                     crate::log!("native_mesh: comp[{}] {} slot(s) pre-moved by their old rest pose", cand.idx, rel.len());
                 }
-                let p_uv: Vec<[f32; 2]> = order.iter().map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0])).collect();
+                // One sheet to the side: our textures repeat, so they look the same there, but the game lays
+                // details of the original's bare skin (and blood, dirt) over the sheet from 0 to 1 only.
+                // They showed as a dark, reddish spot in her hair.
+                let p_uv: Vec<[f32; 2]> = order.iter().map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0])).map(|u| [u[0] - 1.0, u[1]]).collect();
                 let p_col: Vec<[u8; 4]> =
                     order.iter().map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255])).collect();
                 // Diagnostic (`native_force_index`, any value): every vertex rigid on the host's
                 // palette entry for joint 0, so skinning is ruled in or out.
                 let rigid = NATIVE_FORCE_INDEX.load(core::sync::atomic::Ordering::Relaxed) != u32::MAX;
-                let p_w: Vec<[f32; 4]> = if rigid {
+                let own_slots = slot_of.iter().find(|x| x.0 == ci).map(|x| &x.1);
+                let p_w: Vec<[f32; 4]> = if own_slots.is_some() {
+                    order.iter().map(|i| spread[sub(i)].0).collect()
+                } else if rigid {
                     alloc::vec![[1.0, 0.0, 0.0, 0.0]; order.len()]
                 } else {
                     order.iter().map(|i| wsorted[sub(i)].0).collect()
                 };
-                let p_idx: Vec<[u16; 4]> = if rigid {
+                let p_idx: Vec<[u16; 4]> = if let Some(slots) = own_slots {
+                    let of: Vec<u16> = sources.iter().map(|s| slots.iter().find(|x| x.0 == *s).map_or(0, |x| x.1)).collect();
+                    order.iter().map(|i| spread[sub(i)].1.map(|s| of[s as usize])).collect()
+                } else if rigid {
                     alloc::vec![[cand.map.first().copied().unwrap_or(0); 4]; order.len()]
                 } else {
                     order
@@ -5442,7 +5702,7 @@ impl NativePedMeshSwap {
             set_install_note(String::from("no skinned outfit part pair for private Holo geometry"));
             return None;
         }
-        let mut private=Vec::new();
+        let mut private:Vec<(usize,usize,usize)>=Vec::new();
         let mut parts: Vec<HostPatch> = Vec::new();
         let mut hosts_used: Vec<usize> = Vec::new();
         let mut sgs_all: Vec<usize> = Vec::new();
@@ -5638,7 +5898,10 @@ impl NativePedMeshSwap {
             if motion_pair.is_some() {
                 let at=entries_ptr+cand.idx*nm::COMP_ENTRY_STRIDE+nm::COMP_DRW_HD;
                 if comp_slot!=nm::COMP_DRW_HD || rd_chk::<usize>(at)!=Some(cand.drw) || !crate::native_vehicle::is_writable(at,8) {return None;}
-                let (dst,m,owner)=unsafe{player_mesh(cand.drw,cand.model,&cand.gd,cand.vcl,built,md_bytes,md_hdr)}?;
+                let Some((dst,m,owner))=(unsafe{player_mesh(cand.drw,cand.model,&cand.gd,cand.vcl,built,md_bytes,md_hdr)}) else {
+                    for p in &private {release_private(p.1);}
+                    return None;
+                };
                 private.push((cand.idx,dst,m));
                 patch.private_entry=Some((at,dst));
                 let head_id=asset.joint_names.iter().position(|n|n=="Head").and_then(|j|cand.map.get(j)).and_then(|&s|model_palette(cand.model).get(s as usize).copied());
@@ -5646,7 +5909,7 @@ impl NativePedMeshSwap {
                 // bone IDs the renderer will use, including remapped forearm helpers.
                 let original = model_palette(cand.model);
                 let active = exact_pals.iter().find(|e| e.0 == cand.idx).map_or(&original, |e| &e.2);
-                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id,active,HELPER_MASKS.get(cand.idx).unwrap_or(&[]));
+                patch.flex=Flex::new(owner,built,&b.order,asset,&cand.map, &unsafe {SoaTemplate::from_live(cand.gd.vdecl,cand.gd.vb)?},head_id,active,HELPER_MASKS.get(cand.idx).unwrap_or(&[]),own_matrices);
             } else {
             unsafe {
                 core::ptr::copy_nonoverlapping(built.bytes.as_ptr(), cand.gd.vb_gpu_addr as *mut u8, built.bytes.len());
@@ -5778,7 +6041,7 @@ impl NativePedMeshSwap {
                             orig_drw_low,
                             orig_sg_low,
                         });
-                        if stride==0x50 {continue;}
+                        if stride==0x50 {far_bodies(entry_addr,target);continue;}
                         wr::<usize>(entry_addr + nm::COMP_DRW_MID, target);
                         wr::<usize>(entry_addr + nm::COMP_DRW_LOW, target);
                         if plausible(hd_sg) {
@@ -5802,20 +6065,10 @@ impl NativePedMeshSwap {
         };
 
         // Textures: baked / palette diffuse + flat normal + neutral specular.
-        let solid = |name: &str, px: [u8; 4]| -> Option<RuntimeTexture> {
-            let mut v = Vec::with_capacity(64);
-            for _ in 0..16 {
-                v.extend_from_slice(&px);
-            }
-            g.create_texture(name, 4, 4, &v).ok()
-        };
         let (pending_tex, pending_aux) = if let Some((t, aux)) = shared {
             (Some(t), aux)
         } else {
-        let pending_aux = [
-            solid(&alloc::format!("{tex_name}_n"), [128, 128, 255, 255]),
-            solid(&alloc::format!("{tex_name}_s"), [40, 40, 40, 255]),
-        ];
+        let pending_aux = [g.plain_texture([128, 128, 255, 255], 4), g.plain_texture([40, 40, 40, 255], 4)];
         let pending_tex = if let Some((w, h, px)) = baked {
             if NATIVE_LINEAR_TEX.load(core::sync::atomic::Ordering::Relaxed) {
                 // The colour views read our texels as linear light: an sRGB image comes out
@@ -5837,7 +6090,7 @@ impl NativePedMeshSwap {
             }
             g.create_texture(tex_name, 256, 2, &px).ok()
         } else {
-            solid(tex_name, [255, 255, 255, 255])
+            g.plain_texture([255, 255, 255, 255], 4)
         };
         (pending_tex, pending_aux)
         };
@@ -5885,6 +6138,13 @@ impl NativePedMeshSwap {
                 unsafe { wr::<[u32; 4]>(p + nm::DRAWABLE_BUCKET_MASKS, [0; 4]) };
                 hidden_drawables.push((p, orig));
             }
+        }
+        if own_matrices {
+            skin_parts.retain(|p| hosts_used.contains(&p.idx));
+            let capsules = crate::skin_slots::body_capsules(skel);
+            let leg = |i: usize| limbs.legs[i].map(|l| (l[0], l[1]));
+            let thighs = leg(0).zip(leg(1)).map(|(l, r)| [l, r]);
+            crate::skin_slots::set_body(skel, ped_ptr, skin_parts, skin_joints, skin_chains, capsules, thighs);
         }
         // Exact-bone palettes: written in place (array and each cached palette map), kept for restore.
         let mut remaps=Vec::new();
@@ -6022,7 +6282,11 @@ impl NativePedMeshSwap {
             neutral_swaps: Vec::new(),
             our_view: None,
             reasserts: 0,
+            matte: NATIVE_MATTE.load(core::sync::atomic::Ordering::Relaxed),
             entity: ped.entity().live().unwrap_or(0),
+            skin_skel: if own_matrices { skel } else { 0 },
+            far_starts: Vec::new(),
+            far_counts: Vec::new(),
         })
     }
 
@@ -6038,10 +6302,20 @@ impl NativePedMeshSwap {
             self.tex_bound = true;
             return;
         };
-        let white: Vec<u32> = NATIVE_WHITE_TEX.iter().map(|h| h.load(core::sync::atomic::Ordering::Relaxed)).filter(|&h| h != 0).collect();
+        let mut white: Vec<u32> = NATIVE_WHITE_TEX.iter().map(|h| h.load(core::sync::atomic::Ordering::Relaxed)).filter(|&h| h != 0).collect();
+        // Jason's skin parts draw cloth like wet leather with the grey surface map.
+        if (self.matte || self.parts.len() == 2) && !white.contains(&0xC1C0_1CC4) {
+            white.push(0xC1C0_1CC4);
+        }
         if !white.is_empty() && self.pending_white.is_none() {
-            let name = alloc::format!("viper_white_{:x}", viper_rt::sys::now_ms() & 0xFFFF_FFFF);
-            self.pending_white = g.create_texture(&name, 4, 4, &[255u8; 64]).ok();
+            let c = NATIVE_SURFACE.load(core::sync::atomic::Ordering::Relaxed);
+            self.pending_white = if c != 0 { g.plain_texture(c.to_be_bytes(), 64) } else {
+                // (Told to be all zero: stripes of red, green, blue, all and none, to see what each channel does.)
+                let px: Vec<u8> = (0..64 * 64usize).flat_map(|i| {
+                    [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255], [0, 0, 0, 255]][i % 64 / 3 % 5]
+                }).collect();
+                g.create_texture(&alloc::format!("viper_white_{:x}", viper_rt::sys::now_ms() & 0xFFFF_FFFF), 64, 64, &px).ok()
+            };
         }
         if !rt.is_ready(g) || self.pending_aux.iter().flatten().any(|t| !t.is_ready(g)) || self.pending_white.is_some_and(|t| !t.is_ready(g)) {
             return;
@@ -6420,6 +6694,11 @@ impl NativePedMeshSwap {
     /// Whether the game has given the character new render data (a weapon slung on the back
     /// does this, and it stays after the weapon is gone): what we hid and rebound then belongs
     /// to the old render data, which the game may free.
+    /// Whether its colours are on it yet.
+    pub fn is_textured(&self) -> bool {
+        self.tex_bound
+    }
+
     pub fn render_data_moved(&self) -> bool {
         let now=render_data_ptrs(self.comp_guard.draw_handler);
         let old=&self.comp_guard.backups;
@@ -6477,8 +6756,8 @@ impl NativePedMeshSwap {
                         rd_chk::<usize>(e+nm::COMP_SG_HD)!=Some(sg){return None;}
                     lods.push(SavedCompLods{entry_addr:e,material_link:None,torso:None,
                         source_list:e==src+idx*0x50, private:(target!=part.drawable).then_some((part.drawable,target)),
-                        orig_drw_mid:rd_chk(e+nm::COMP_DRW_MID)?, orig_sg_mid:rd_chk(e+nm::COMP_SG_MID)?,
-                        orig_drw_low:rd_chk(e+nm::COMP_DRW_LOW)?, orig_sg_low:rd_chk(e+nm::COMP_SG_LOW)?});
+                        orig_drw_mid:rd_chk(e+nm::COMP_DRW_MID).map(|p:usize|if p==target {part.drawable} else {p})?, orig_sg_mid:rd_chk(e+nm::COMP_SG_MID)?,
+                        orig_drw_low:rd_chk(e+nm::COMP_DRW_LOW).map(|p:usize|if p==target {part.drawable} else {p})?, orig_sg_low:rd_chk(e+nm::COMP_SG_LOW)?});
                 }
             }
             if !hosts.is_empty() && hosts!=found{return None;}
@@ -6511,7 +6790,10 @@ impl NativePedMeshSwap {
         self.comp_guard=guard;
         for item in &lods {
             if let Some((_,dst))=item.private {
-                unsafe {wr::<usize>(item.entry_addr+nm::COMP_DRW_HD,dst);}
+                unsafe {
+                    wr::<usize>(item.entry_addr+nm::COMP_DRW_HD,dst);
+                    if item.source_list {far_bodies(item.entry_addr,dst);}
+                }
             }
         }
         self.saved_lods=lods;
@@ -6535,6 +6817,8 @@ impl NativePedMeshSwap {
     }
 
     pub fn forget_render_data(&mut self) {
+        self.far_starts.clear();
+        self.far_counts.clear();
         self.saved_lods.clear();
         self.comp_guard.backups.clear();
         self.palmap_backup.clear();
@@ -6545,6 +6829,8 @@ impl NativePedMeshSwap {
     fn keep_hidden(&mut self) {
         self.watch_outfit();
         if self.render_data_moved() {
+            self.far_starts.clear();
+            self.far_counts.clear();
             return;
         }
         let mut n = self.comp_guard.reassert(&self.hosts);
@@ -6632,10 +6918,75 @@ impl NativePedMeshSwap {
                 }
             }
         }
+        self.far_tables();
         if n > 0 {
             self.reasserts += 1;
             if self.reasserts <= 5 || self.reasserts % 300 == 0 {
                 crate::log!("native_mesh: the game showed the original character again ({n} values); hidden again (#{})", self.reasserts);
+            }
+        }
+    }
+
+    /// An outfit's bone tables (mesh bone -> place in the skeleton's list of matrices) stand one after the
+    /// other in a single one, four per part: near, middle, middle for a distance, far. `*(rd + 0xA0)` says
+    /// where each begins (built by `0x27B_AC00`). Our mesh is what all four show, so they all begin where
+    /// the near one does: with the original's tables for a distance her hands and feet went astray. The
+    /// list is sorted by level, and from afar the game fills only its beginning (as many as `rd + 0xB8`
+    /// says per level; it also asks for the memory by that number): all of it, for ours.
+    fn far_tables(&mut self) {
+        let dh = rd_chk::<usize>(self.ped_ptr + g::ENTITY_DRAWABLE).unwrap_or(0);
+        for rdp in render_data_ptrs(dh) {
+            let table = rd_chk::<usize>(rdp + RD_TABLE_STARTS).unwrap_or(0);
+            let parts = rd_chk::<u32>(rdp + nm::RD_COMP_COUNT).unwrap_or(0) as usize;
+            if !plausible(table) || !(1..=64).contains(&parts) || !crate::native_vehicle::is_writable(table, parts * 8) {
+                continue;
+            }
+            // SAFETY: `render_data_ptrs` has checked that much of it.
+            let counts = unsafe { rd::<[u32; 4]>(rdp + RD_BONE_COUNTS) };
+            if !(16..=1024).contains(&counts[0]) || counts.iter().any(|&c| c > counts[0]) || !crate::native_vehicle::is_writable(rdp + RD_BONE_COUNTS, 16) {
+                continue;
+            }
+            if counts[1..].iter().any(|&c| c != counts[0]) {
+                self.far_counts.retain(|f| f.0 != rdp);
+                self.far_counts.push((rdp, table, counts));
+                // SAFETY: just checked.
+                unsafe { wr::<[u32; 4]>(rdp + RD_BONE_COUNTS, [counts[0]; 4]) };
+                crate::dlog!("native_mesh: bones per level {counts:?}; {} for all now", counts[0]);
+            }
+            for &comp in self.hosts.iter().filter(|&&c| c < parts) {
+                let at = table + comp * 8;
+                // SAFETY: inside the table, checked above.
+                let was = unsafe { rd::<[u16; 4]>(at) };
+                if was[1..].iter().all(|&s| s == was[0]) {
+                    continue;
+                }
+                self.far_starts.retain(|f| f.at != at);
+                self.far_starts.push(FarStarts { rd: rdp, table, at, was });
+                // SAFETY: as above.
+                unsafe { wr::<[u16; 4]>(at, [was[0]; 4]) };
+                crate::dlog!("native_mesh: part {comp}: bone tables begin at {was:?}; all at {} now", was[0]);
+            }
+        }
+    }
+
+    /// Undoes [`far_tables`](Self::far_tables), where the outfit is still the same.
+    fn restore_far_tables(&mut self) {
+        for f in self.far_starts.drain(..) {
+            if rd_chk::<usize>(f.rd + RD_TABLE_STARTS) == Some(f.table)
+                && crate::native_vehicle::is_writable(f.at, 8)
+                && rd_chk::<[u16; 4]>(f.at) == Some([f.was[0]; 4])
+            {
+                // SAFETY: just checked.
+                unsafe { wr::<[u16; 4]>(f.at, f.was) };
+            }
+        }
+        for (rdp, table, was) in self.far_counts.drain(..) {
+            if rd_chk::<usize>(rdp + RD_TABLE_STARTS) == Some(table)
+                && crate::native_vehicle::is_writable(rdp + RD_BONE_COUNTS, 16)
+                && rd_chk::<[u32; 4]>(rdp + RD_BONE_COUNTS) == Some([was[0]; 4])
+            {
+                // SAFETY: just checked.
+                unsafe { wr::<[u32; 4]>(rdp + RD_BONE_COUNTS, was) };
             }
         }
     }
@@ -6681,7 +7032,9 @@ impl NativePedMeshSwap {
     }
 
     pub fn restore(&mut self, g: &Game<'_>) {
+        crate::skin_slots::clear_body(core::mem::take(&mut self.skin_skel));
         if self.render_data_moved(){self.forget_render_data();}
+        self.restore_far_tables();
         self.restore_views();
         let all_live = self.parts.iter().all(|p| p.live());
         if all_live {
@@ -6703,6 +7056,7 @@ impl NativePedMeshSwap {
                 unsafe { wr::<u64>(md + nm::MD_HEADER, hdr) };
             }
         }
+        let private:Vec<usize>=self.parts.iter().filter_map(|p|p.private_entry.map(|e|e.1)).collect();
         for p in self.parts.drain(..) {
             p.restore();
         }
@@ -6788,7 +7142,12 @@ impl NativePedMeshSwap {
                         if rd_chk::<usize>(s.entry_addr+nm::COMP_DRW_HD)!=Some(dst){continue;}
                         wr::<usize>(s.entry_addr+nm::COMP_DRW_HD,orig);
                     }
-                    if s.source_list {continue;}
+                    if s.source_list {
+                        for (off,was) in [(nm::COMP_DRW_MID,s.orig_drw_mid),(nm::COMP_DRW_LOW,s.orig_drw_low)] {
+                            if s.private.is_some_and(|p|rd::<usize>(s.entry_addr+off)==p.1) {wr::<usize>(s.entry_addr+off,was);}
+                        }
+                        continue;
+                    }
                     if let Some((original,_,_,sg,host))=s.torso {
                         if rd::<usize>(s.entry_addr+nm::COMP_DRW_HD)!=host {continue;}
                         if rd::<usize>(s.entry_addr+nm::COMP_SG_HD)==sg {
@@ -6803,6 +7162,8 @@ impl NativePedMeshSwap {
             }
         }
         self.comp_guard.restore();
+        for dst in private {release_private(dst);}
+        if let Some(rt)=self.pending_white.take() {rt.release(g);}
         crate::dlog!("native_mesh: SWAP RESTORED ped={:#x} comp[{}]", self.ped_ptr, self.host_comp_idx);
     }
 }
@@ -8037,6 +8398,37 @@ mod tests {
         assert!(build_rage_meshlet_buf(&pack).is_none());
     }
 
+    /// What the game's skinning makes of a stored place and a packed normal, before the bones: `unpackPos64`
+    /// (axis 0) and `decodePackedFrame` with `octDecode` in PengVIn's `ped_skinning.comp`.
+    fn as_the_game_reads(place: [f32; 3], normal: u32) -> ([f32; 3], [f32; 3]) {
+        let c = |q: u32| (q & 0x3ff) as f32 * 2.0 / 1023.0 - 1.0;
+        let (x, y) = (c(normal), c(normal >> 10));
+        let z = 1.0 - x.abs() - y.abs();
+        let t = (-z).clamp(0.0, 1.0);
+        let n = [x + if x >= 0.0 { -t } else { t }, y + if y >= 0.0 { -t } else { t }, z];
+        let l = glb::sqrt_f32(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        ([place[2], place[1], place[0]], n.map(|v| v / l))
+    }
+
+    #[test]
+    fn the_game_sees_a_ped_models_normals_on_the_side_they_face() {
+        // Small triangles facing every way, their corners and normal stored like a model's.
+        for n in [[1.0f32, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.6, 0.0, 0.8], [-0.48, 0.64, -0.6]] {
+            let side = if n[0].abs() < 0.5 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            let u = cross(n, side);
+            let v = cross(n, u);
+            let corners = [[0.0; 3], u, v].map(|d| core::array::from_fn(|i| [0.3, -0.1, 1.2][i] + 0.01 * d[i]));
+            let packed = pack_normal_frame(bind_to_vertex_normal(n), None, 1.0);
+            let seen = corners.map(|p| as_the_game_reads(bind_to_vertex_space(p), packed));
+            let edge = |k: usize| core::array::from_fn(|i| seen[k].0[i] - seen[0].0[i]);
+            let faces = cross(edge(1), edge(2));
+            let l = glb::sqrt_f32(faces[0] * faces[0] + faces[1] * faces[1] + faces[2] * faces[2]);
+            let dot: f32 = (0..3).map(|i| faces[i] / l * seen[0].1[i]).sum();
+            assert!(dot > 0.999, "{n:?} faces {faces:?} and is lit as {:?}", seen[0].1);
+        }
+    }
+
     #[test]
     fn groups_split_over_related_hosts_before_unrelated_ones() {
         // Hosts: 0 and 1 carry the arm bones (cost 1-2) with 1000 tris of room each; 2 has room
@@ -8765,13 +9157,15 @@ struct Flex {
     face:Option<crate::face_morph::FaceAnim>,
 }
 impl Flex {
-    fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>,palette:&[u32],skip:&[bool])->Option<Self>{
+    fn new(owner:usize,b:&BuiltSoaVb,order:&[u32],a:&GlbAsset,map:&[u16],tpl:&SoaTemplate,head_id:Option<u32>,palette:&[u32],skip:&[bool],face_only:bool)->Option<Self>{
         if a.positions.len()<12945 || order.len()!=b.vert_count as usize || b.channel_offsets[0]<128{return None;}
         let mut points=Vec::new();let mut shape=Vec::new();
         let hair_ids = crate::hair_sim::HAIR_RIG.lock().as_ref()
             .map(|r| r.vertices().collect::<alloc::collections::BTreeSet<_>>());
         let sway = HAIR_SWAY.load(core::sync::atomic::Ordering::Relaxed);
         for (k,&id) in order.iter().enumerate(){
+            // (With matrices of our own, bones move everything but the face.)
+            if face_only {break;}
             let i=id as usize;
             let p=*a.positions.get(i)?;
             let uv=*a.uvs.get(i)?;
@@ -8800,7 +9194,7 @@ impl Flex {
             if t>0.0 {points.push((k,base,t.min(1.0)));}
         }
         // Hair physics (a `.hair` rig beside the model): its vertices join the flex range.
-        let rig=if crate::hair_sim::HAIR_PHYSICS.load(core::sync::atomic::Ordering::Relaxed) {crate::hair_sim::HAIR_RIG.lock().clone()} else {None};
+        let rig=if crate::hair_sim::HAIR_PHYSICS.load(core::sync::atomic::Ordering::Relaxed) && !face_only {crate::hair_sim::HAIR_RIG.lock().clone()} else {None};
         let hair_ks:Vec<usize>=match (&rig,head_id) {
             (Some(r),Some(_))=>{let set:alloc::collections::BTreeSet<u32>=r.vertices().collect();order.iter().enumerate().filter(|(_,i)|set.contains(i)).map(|(k,_)|k).collect()}
             _=>Vec::new(),
@@ -8816,15 +9210,17 @@ impl Flex {
             face_set.extend(order.iter().enumerate().filter(|(_,i)|f.rigid.contains(i)).map(|(k,_)|k));
         }
         // Joint correction: every vertex carried by more than one bone (game bones via the palette).
-        let fix_on=crate::joint_fix::JOINT_FIX.load(core::sync::atomic::Ordering::Relaxed);
+        let fix_on=crate::joint_fix::JOINT_FIX.load(core::sync::atomic::Ordering::Relaxed) && !face_only;
         let bones_of:Vec<[(u32,f32);4]>=order.iter().map(|&i|{
             let i=i as usize;
             let (js,ws)=(a.joints.get(i).copied().unwrap_or([0;4]),a.weights.get(i).copied().unwrap_or([0.0;4]));
             core::array::from_fn(|s|(map.get(js[s] as usize).and_then(|&m|palette.get(m as usize)).copied().unwrap_or(0),ws[s]))
         }).collect();
         let joint_ks:Vec<usize>=if fix_on {(0..order.len()).filter(|&k|!skip.get(k).copied().unwrap_or(false)&&!face_set.contains(&k)).filter(|&k|bones_of[k].iter().filter(|e|e.1>0.04&&e.0!=0).count()>=2).collect()} else {Vec::new()};
-        let start=points.first()?.0.min(shape.first().map_or(usize::MAX,|e|e.0)).min(hair_ks.first().copied().unwrap_or(usize::MAX)).min(joint_ks.first().copied().unwrap_or(usize::MAX)).min(face_ks.first().copied().unwrap_or(usize::MAX));
-        let end=points.last()?.0.max(shape.last().map_or(0,|e|e.0)).max(hair_ks.last().copied().unwrap_or(0)).max(joint_ks.last().copied().unwrap_or(0)).max(face_ks.last().copied().unwrap_or(0))+1;
+        if points.is_empty() && !face_only {return None;}
+        let start=points.first().map_or(usize::MAX,|e|e.0).min(shape.first().map_or(usize::MAX,|e|e.0)).min(hair_ks.first().copied().unwrap_or(usize::MAX)).min(joint_ks.first().copied().unwrap_or(usize::MAX)).min(face_ks.first().copied().unwrap_or(usize::MAX));
+        if start==usize::MAX {return None;}
+        let end=points.last().map_or(0,|e|e.0).max(shape.last().map_or(0,|e|e.0)).max(hair_ks.last().copied().unwrap_or(0)).max(joint_ks.last().copied().unwrap_or(0)).max(face_ks.last().copied().unwrap_or(0))+1;
         let off=b.channel_offsets[0] as usize+start*8;
         let rest:Vec<u64>=b.bytes.get(off..off+(end-start)*8)?.chunks_exact(8).map(|x|u64::from_le_bytes(x.try_into().unwrap())).collect();
         let mut inv=[0.;3];
@@ -8845,7 +9241,7 @@ impl Flex {
         crate::log!("Holo flex tail={} hair={} range={} cpu={cpu:x} gpu={gpu:x}",tails,points.len()-tails,rest.len());
         let motion = head_id.filter(|_| points.len() > tails)
             .map(|id| HeadMotion { id, skeleton: 0, index: 0, prev: None });
-        Some(Self{motion,peak_sway:0.0,waist:RiderWeights::new(b,order,a,map,tpl),ride:0.,shape,owner,cpu,gpu,off,inv,out:rest.clone(),rest,points,prev:[0.;8],time:0,speed:[0.;3],x:[[0.;3];6],v:[[0.;3];6],wave:[0.,1.],frames:0,hair,hair_reset:true,joints,face})
+        Some(Self{motion,peak_sway:0.0,waist:if face_only {None} else {RiderWeights::new(b,order,a,map,tpl)},ride:0.,shape,owner,cpu,gpu,off,inv,out:rest.clone(),rest,points,prev:[0.;8],time:0,speed:[0.;3],x:[[0.;3];6],v:[[0.;3];6],wave:[0.,1.],frames:0,hair,hair_reset:true,joints,face})
     }
     fn step(&mut self,now:u64,p:[f32;8],bike:bool,hair_ctx:Option<(usize,([f32;3],[f32;3],[f32;3],[f32;3]))>){
         let ms=now.saturating_sub(self.time);
@@ -8947,6 +9343,18 @@ impl Flex {
 }
 impl NativePedMeshSwap {
     pub fn tick_flex(&mut self,ped:&Ped<'_>,now:u64){
+        if self.skin_skel!=0 {
+            let (skel,entity)=(ped_skeleton(ped),ped.entity().live().unwrap_or(0));
+            if plausible(skel) && entity!=0 && skel!=self.skin_skel {
+                crate::log!("skin slots: her skeleton moved from {:x} to {skel:x}",self.skin_skel);
+                crate::skin_slots::move_body(self.skin_skel,skel,entity);
+                self.far_starts.clear();
+                self.far_counts.clear();
+                self.skin_skel=skel;
+            }
+            let sits=ped.vehicle().ok().flatten().is_some();
+            crate::skin_slots::CALM.store(if sits {1000} else {0},core::sync::atomic::Ordering::Relaxed);
+        }
         if !self.is_live()||self.render_data_moved(){return;}
         let (Ok(p),Ok([r,f,u]))=(ped.position(),ped.entity().basis())else{return};
         let skel=ped_skeleton(ped);

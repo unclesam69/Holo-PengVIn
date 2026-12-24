@@ -1,0 +1,9 @@
+# Settings, read again whenever this file changes. The hotkey goes into viper.toml, one folder up:
+# [keys] with merchant = "T" (that is what it is if you say nothing).
+
+[mod]
+debug = false
+
+# How loud the music on the road and the coins are, 0 (off) to 1. They are Ogg files of your own, in the
+# folder sounds beside this file: ride/*.ogg while the wagon is driven, coin.ogg for a trade.
+cart_music = 0.35

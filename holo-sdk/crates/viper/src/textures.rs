@@ -193,12 +193,28 @@ impl RuntimeTexture {
         }
     }
 
-    /// Frees the texture and its dictionary.
+    /// Frees the texture and its dictionary. (Not one of [`Game::plain_texture`]: those stay.)
     pub fn release(self, g: &Game<'_>) {
+        if PLAIN.lock().iter().any(|p| p.texture == self) {
+            return;
+        }
         engine::texture_request_release(self.id);
         g.state().borrow_mut().textures.retain(|(id, _)| *id != self.id);
     }
 }
+
+/// A texture of one colour, made once ([`Game::plain_texture`]).
+struct Plain {
+    rgba: [u8; 4],
+    size: u32,
+    texture: RuntimeTexture,
+    /// When it was asked for (ms).
+    since: u64,
+}
+
+static PLAIN: viper_rt::sys::Mutex<Vec<Plain>> = viper_rt::sys::Mutex::new(Vec::new());
+/// How long the game may take to make one, ms.
+const PLAIN_WAIT: u64 = 3000;
 
 /// Where an image goes on screen, in the UI's 1920 x 1080 pixels (top left 0, 0).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -293,6 +309,24 @@ impl Game<'_> {
             .ok_or(Error::Refused("the game did not take the texture"))?;
         self.state().borrow_mut().textures.push((id, file));
         Ok(RuntimeTexture { id, key: engine::txd_key(name) })
+    }
+
+    /// A texture of one colour, `size` x `size`, made once and then kept: a plain normal map, for instance.
+    /// Freed and made again for every mesh, such small textures are given each other's memory, and the
+    /// renderer can go on showing what was there before. A normal map that shows another colour turns
+    /// the light on the whole body round (one change of outfit in five came out dark).
+    pub fn plain_texture(&self, rgba: [u8; 4], size: u32) -> Option<RuntimeTexture> {
+        let now = viper_rt::sys::now_ms();
+        let mut all = PLAIN.lock();
+        all.retain(|p| (p.rgba, p.size) != (rgba, size) || p.texture.is_ready(self) || now.saturating_sub(p.since) < PLAIN_WAIT);
+        if let Some(p) = all.iter().find(|p| (p.rgba, p.size) == (rgba, size)) {
+            return Some(p.texture);
+        }
+        let px: Vec<u8> = rgba.iter().copied().cycle().take((size * size * 4) as usize).collect();
+        let name = alloc::format!("viper_plain_{:08x}_{size}_{:x}", u32::from_be_bytes(rgba), now & 0xFFFF_FFFF);
+        let texture = self.create_texture(&name, size, size, &px).ok()?;
+        all.push(Plain { rgba, size, texture, since: now });
+        Some(texture)
     }
 
     /// Makes texture `name` of dictionary `dict` show texture `with_name` of dictionary `with`

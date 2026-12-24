@@ -239,6 +239,8 @@ struct Target {
     pose: Vec<Quat>,
     /// The game's own transforms, put back at the next tick: its physics and logic work from them.
     own: Vec<(usize, viper::facial::TransformV, viper::facial::TransformV)>,
+    /// Where the bones were put, by slot.
+    wrote: Vec<(usize, [f32; 4])>,
 }
 
 impl Target {
@@ -250,37 +252,61 @@ impl Target {
         }
     }
 
-    /// The skeletons hung on this one (a face's) have no parent bone in it: each goes along with the
-    /// moved bone it was nearest to. Returns their roots.
-    fn carry_faces(&self, view: &mut SkeletonBufferView, moved: &[usize]) -> Vec<usize> {
+    /// The face's skeleton hangs on this one without a parent bone in it: all of it goes along with the
+    /// head, every bone as the game had it.
+    fn carry_faces(&self, view: &mut SkeletonBufferView) {
         let own = |slot: usize| self.own.iter().find(|o| o.0 == slot).map(|o| o.2);
-        let turn_back = |q: Quat| [-q[0], -q[1], -q[2], q[3]];
-        let mut roots = Vec::new();
-        let hung: Vec<usize> = (1..view.total_bones()).filter(|&b| view.parent_index(b).is_none()).collect();
-        for b in hung {
-            let Some((slot, was)) = view.bone_to_slot(b).and_then(|s| Some((s, own(s)?))) else { continue };
-            let from = |x: &viper::facial::TransformV| [0, 1, 2].map(|i| was.trans[i] - x.trans[i]);
-            let near = moved
-                .iter()
-                .filter_map(|&m| view.bone_to_slot(m).and_then(|s| Some((s, own(s)?))))
-                .min_by(|a, b| from(&a.1).iter().map(|v| v * v).sum::<f32>().total_cmp(&from(&b.1).iter().map(|v| v * v).sum::<f32>()));
-            let Some((bone, bone_was)) = near else { continue };
-            let Some(bone_is) = view.read_object(bone) else { continue };
-            let turned = quat_mul(bone_is.rot, turn_back(bone_was.rot));
-            let off = quat_rotate_vec3(turned, from(&bone_was));
-            let mut is = was;
-            for i in 0..3 {
-                is.trans[i] = bone_is.trans[i] + off[i];
+        let head = viper::native_mesh::skeleton_bone_index(self.skel, viper::glb::bones::joaat_lower("SKEL_Head"));
+        let head = head.and_then(|i| view.bone_to_slot(usize::try_from(i).ok()?)).and_then(|s| Some((s, own(s)?, view.read_object(s)?)));
+        let Some((_, was, is)) = head else { return };
+        let turned = quat_mul(is.rot, [-was.rot[0], -was.rot[1], -was.rot[2], was.rot[3]]);
+        for b in 1..view.total_bones() {
+            let mut root = b;
+            while let Some(p) = view.parent_index(root) {
+                root = p;
             }
-            is.rot = quat_normalize(quat_mul(turned, was.rot));
-            view.write_object(slot, is);
-            roots.push(b);
+            if root == 0 {
+                continue;
+            }
+            let near = |x: &viper::facial::TransformV| [0, 1, 2].map(|i| x.trans[i] - was.trans[i]);
+            // (The other skeletons without a parent, by the ground, are aiming helpers.)
+            let hangs = view.bone_to_slot(root).and_then(own).is_some_and(|r| near(&r).iter().map(|v| v * v).sum::<f32>() < 0.25);
+            let Some((slot, mut x)) = view.bone_to_slot(b).and_then(|s| Some((s, own(s)?))).filter(|_| hangs) else { continue };
+            let off = quat_rotate_vec3(turned, near(&x));
+            for i in 0..3 {
+                x.trans[i] = is.trans[i] + off[i];
+            }
+            x.rot = quat_normalize(quat_mul(turned, x.rot));
+            view.write_object(slot, x);
         }
-        roots
     }
 
     /// Writes the pose, keeping the game's own.
     fn write(&mut self, view: &mut SkeletonBufferView) {
+        // Written once already this frame: what the game has not touched since is not its own.
+        let before = core::mem::take(&mut self.own);
+        let still: Vec<bool> = self.wrote.iter().map(|w| self.off(view, w) < 1e-5).collect();
+        self.put(view);
+        if !before.is_empty() {
+            for ((slot, _), _) in self.wrote.iter().zip(&still).filter(|(_, &same)| same) {
+                if let (Some(old), Some(now)) = (before.iter().find(|o| o.0 == *slot), self.own.iter_mut().find(|o| o.0 == *slot)) {
+                    *now = *old;
+                }
+            }
+        }
+        self.wrote = (0..view.active_bones()).filter_map(|s| Some((s, view.read_object(s)?.trans))).collect();
+    }
+
+    /// How far the bones are from where they were written (m).
+    fn moved(&self, view: &SkeletonBufferView) -> f32 {
+        self.bones.iter().filter_map(|&b| view.bone_to_slot(b)).filter_map(|s| self.wrote.get(s)).map(|w| self.off(view, w)).fold(0.0, f32::max)
+    }
+
+    fn off(&self, view: &SkeletonBufferView, &(s, was): &(usize, [f32; 4])) -> f32 {
+        view.read_object(s).map_or(0.0, |x| (0..3).map(|i| (x.trans[i] - was[i]).powi(2)).sum::<f32>().sqrt())
+    }
+
+    fn put(&mut self, view: &mut SkeletonBufferView) {
         self.own = (0..view.active_bones()).filter_map(|s| Some((s, view.read_local(s)?, view.read_object(s)?))).collect();
         for (&b, &q) in self.bones.iter().zip(&self.pose) {
             let Some(slot) = view.bone_to_slot(b) else { continue };
@@ -314,8 +340,7 @@ impl Target {
             let mut all = self.bones.clone();
             all.push(0);
             view.propagate_bones(&all);
-            let faces = self.carry_faces(view, &all);
-            view.propagate_bones(&faces);
+            self.carry_faces(view);
         } else {
             view.propagate_bones(&self.bones);
         }
@@ -352,6 +377,8 @@ impl Slot {
 
 static DRIVER: Slot = Slot::new();
 static HORSE: Slot = Slot::new();
+/// Whoever sits beside the driver.
+static RIDER: Slot = Slot::new();
 /// Where her hands hold the reins (left, right), relative to her as the skeleton sees it.
 static HANDS: Mutex<Option<[[f32; 3]; 2]>> = Mutex::new(None);
 pub static WRITES: AtomicU32 = AtomicU32::new(0);
@@ -390,10 +417,39 @@ pub fn set(skel: usize, names: &[u32], pose: Vec<Quat>, blend: f32, hips: Option
             .collect::<Option<Vec<_>>>()?,
     };
     let pose = if blend >= 1.0 { pose } else { bones.iter().zip(pose).map(|(&b, p)| now(b).map_or(p, |q| mix(q, p, blend))).collect() };
-    *t = Some(Target { skel, names: names.to_vec(), hips, root: None, bones, pose, own: Vec::new() });
+    *t = Some(Target { skel, names: names.to_vec(), hips, root: None, bones, pose, own: Vec::new(), wrote: Vec::new() });
     DRIVER.fresh.store(1, Relaxed);
     DRIVER.skel.store(skel, Relaxed);
     off
+}
+
+/// Sets the pose of whoever sits beside the driver for the frame, `blend` of the way from the game's
+/// own. Bones they haven't got are left out.
+pub fn set_rider(skel: usize, names: &[u32], pose: Vec<Quat>, blend: f32) -> Option<()> {
+    let mut t = RIDER.target.lock().ok()?;
+    // SAFETY: the caller passes the live ped's skeleton.
+    let mut view = unsafe { SkeletonBufferView::from_skeleton(skel) }?;
+    if let Some(mut o) = t.take().filter(|o| o.skel == skel) {
+        o.give_back(&mut view);
+    }
+    let (bones, pose) = names
+        .iter()
+        .zip(pose)
+        .filter_map(|(&h, q)| {
+            let b = viper::native_mesh::skeleton_bone_index(skel, h).filter(|&i| i >= 0)? as usize;
+            let own = view.read_local(view.bone_to_slot(b)?)?.rot;
+            Some((b, if blend >= 1.0 { q } else { mix(own, q, blend) }))
+        })
+        .unzip();
+    *t = Some(Target { skel, bones, pose, ..Target::default() });
+    RIDER.fresh.store(1, Relaxed);
+    RIDER.skel.store(skel, Relaxed);
+    Some(())
+}
+
+/// Leaves them to the game. `skel` as for [`clear`].
+pub fn clear_rider(skel: usize) {
+    RIDER.clear(skel);
 }
 
 /// Sets the horse's pose for the frame, `blend` of the way from the game's own. Returns where that
@@ -425,7 +481,7 @@ pub fn set_horse(skel: usize, names: &[u32], pose: crate::gaits::Pose, blend: f3
             *q = now(b).map_or(*q, |own| mix(own.rot, *q, blend));
         }
     }
-    let mut new = Target { skel, names: Vec::new(), hips: None, root: Some(root), bones, pose: turns, own: Vec::new() };
+    let mut new = Target { skel, names: Vec::new(), hips: None, root: Some(root), bones, pose: turns, own: Vec::new(), wrote: Vec::new() };
     // A look at what it will be, and back: the game's logic works from its own pose.
     new.write(&mut view);
     let seen = look
@@ -483,10 +539,63 @@ unsafe extern "win64" fn skinning(job: usize) -> usize {
     // SAFETY: the job's first field is the skeleton, as the original reads it.
     let skel = unsafe { *(job as *const usize) };
     pose(skel, &DRIVER, true);
+    pose(skel, &RIDER, true);
     pose(skel, &HORSE, false);
     // SAFETY: the trampoline runs the original.
     let orig: unsafe extern "win64" fn(usize) -> usize = unsafe { core::mem::transmute(TRAMP.load(Relaxed)) };
     unsafe { orig(job) }
+}
+
+static PED: AtomicUsize = AtomicUsize::new(0);
+/// toml `record_motion`: note her motion, for tuning the physics outside the game.
+pub static RECORD_MOTION: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The bones a recording holds.
+const RECORD: [&str; 22] = [
+    "SKEL_Pelvis", "SKEL_Spine0", "SKEL_Spine1", "SKEL_Spine2", "SKEL_Spine3", "SKEL_Neck0", "SKEL_Head", "SKEL_L_Clavicle",
+    "SKEL_L_UpperArm", "SKEL_L_Forearm", "SKEL_L_Hand", "SKEL_R_Clavicle", "SKEL_R_UpperArm", "SKEL_R_Forearm", "SKEL_R_Hand",
+    "SKEL_L_Thigh", "SKEL_L_Calf", "SKEL_L_Foot", "SKEL_R_Thigh", "SKEL_R_Calf", "SKEL_R_Foot", "SKEL_ROOT",
+];
+static RECORDING: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+/// Notes the pose the frame is drawn with (the test's recording): time, place, right, forward and up
+/// axes, then place and rotation of every bone of `RECORD`.
+fn record(skel: usize) {
+    use std::io::Write as _;
+    let ped = PED.load(Relaxed);
+    // SAFETY: the live player's skeleton and entity, seen this frame.
+    let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else { return };
+    let Ok(mut r) = RECORDING.lock() else { return };
+    if ped == 0 || r.len() > 60 * 120 * 180 {
+        return;
+    }
+    let (p, b) = unsafe { (viper_rt::engine::position(ped), viper_rt::engine::basis(ped)) };
+    let us = viper_rt::sys::now_us() as u64 % 1_000_000_000;
+    // (Seconds and the rest apart: an f32 holds no microseconds of a long time.)
+    let mut row = alloc::vec![(us / 1_000_000) as f32, (us % 1_000_000) as f32, p.x, p.y, p.z];
+    for v in b {
+        row.extend([v.x, v.y, v.z]);
+    }
+    for n in RECORD {
+        let x = viper::native_mesh::skeleton_bone_index(skel, viper::glb::bones::joaat_lower(n)).filter(|&i| i >= 0).and_then(|i| view.read_object(view.bone_to_slot(i as usize)?));
+        match x {
+            Some(x) => { row.extend(&x.trans[..3]); row.extend(x.rot); }
+            None => row.extend([f32::NAN; 7]),
+        }
+    }
+    r.extend(&row);
+    if (r.len() / row.len()) % 60 == 0 {
+        if let Some(d) = crate::pengvin::data_dir() {
+            if let Ok(mut f) = std::fs::File::create(std::path::Path::new(d).join("motion.f32")) {
+                for v in r.iter() {
+                    let _ = f.write_all(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+pub fn record_of(ped: usize) {
+    PED.store(ped, Relaxed);
 }
 
 type Body = unsafe extern "win64" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize;
@@ -494,9 +603,18 @@ type Body = unsafe extern "win64" fn(usize, usize, usize, usize, usize, usize, u
 unsafe extern "win64" fn body_skinning(skel: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize) -> usize {
     // (Not hers: for her it runs before the frame's animation is done, which would undo the pose.)
     pose(skel, &HORSE, false);
+    let ours = viper::skin_slots::watched(skel);
+    if ours && RECORD_MOTION.load(Relaxed) {
+        record(skel);
+    }
     // SAFETY: the trampoline runs the original, with all it was given.
     let orig: Body = unsafe { core::mem::transmute(BODY_TRAMP.load(Relaxed)) };
-    unsafe { orig(skel, b, c, d, e, f, g, h) }
+    let done = unsafe { orig(skel, b, c, d, e, f, g, h) };
+    if ours {
+        // SAFETY: the game's own arguments (the count is 32 bits), and it has just filled the list.
+        unsafe { viper::skin_slots::after(skel, b, c as u32 as usize, d) };
+    }
+    done
 }
 
 pub fn install() -> Result<(), alloc::string::String> {
@@ -506,12 +624,15 @@ pub fn install() -> Result<(), alloc::string::String> {
     if TRAMP.load(Relaxed) == 0 {
         crate::pengvin::install_game_detour(RVA, &PROLOGUE, skinning as usize, &TRAMP)?;
     }
+    viper::skin_slots::HOOKED.store(true, Relaxed);
     Ok(())
 }
 
 pub fn uninstall() {
+    viper::skin_slots::HOOKED.store(false, Relaxed);
     clear(0);
     clear_horse(0);
+    clear_rider(0);
     for (rva, tramp) in [(RVA, &TRAMP), (BODY_RVA, &BODY_TRAMP)] {
         if tramp.load(Relaxed) != 0 && crate::pengvin::remove_game_detour(rva) {
             tramp.store(0, Relaxed);
@@ -522,14 +643,29 @@ pub fn uninstall() {
 /// Writes the pose, once a frame. Meshes are skinned on several threads: the others wait for it.
 fn apply(slot: &Slot, skel: usize, driver: bool) {
     let Ok(mut t) = slot.target.lock() else { return };
-    if slot.fresh.swap(0, Relaxed) == 0 {
+    let fresh = slot.fresh.swap(0, Relaxed) != 0;
+    if !fresh && driver {
         return;
     }
     let Some(t) = t.as_mut().filter(|t| t.skel == skel) else { return };
     // SAFETY: set this frame from the live player or horse.
     let Some(mut view) = (unsafe { SkeletonBufferView::from_skeleton(t.skel) }) else { return };
+    if !fresh {
+        // A horse is skinned in parts, and the game can move it on between two of them: then its head
+        // is drawn in another pose than its body and the bridle.
+        let off = t.moved(&view);
+        if t.wrote.is_empty() || off < 0.002 {
+            return;
+        }
+        static AGAIN: AtomicU32 = AtomicU32::new(0);
+        let n = AGAIN.fetch_add(1, Relaxed);
+        if n % 300 == 0 {
+            viper::log!("driver: the game had moved the horse by {off:.3} m between two of its parts ({n} times before)");
+        }
+    }
     t.write(&mut view);
-    if !driver {
+    // (Only the driver holds the reins.)
+    if !core::ptr::eq(slot, &DRIVER) {
         return;
     }
     // Between the thumb and the first finger.

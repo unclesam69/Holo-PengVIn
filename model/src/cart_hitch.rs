@@ -69,6 +69,8 @@ pub(super) struct Draft {
     pub(super) yoke: f32,
     /// The pull on the reins, -1 to 1.
     pub(super) rein: f32,
+    /// What the wagon carries, 0 (empty) to 1 (all it can take).
+    pub(super) load: f32,
 }
 
 impl Draft {
@@ -95,17 +97,20 @@ impl Draft {
     /// Advances the speed and the yoke. Returns the wagon's turn (radians, positive left).
     pub(super) fn step(&mut self, reins: Reins, dt: f32) -> f32 {
         let ratio = (self.speed.abs() / Self::MAX_SPEED).min(1.0);
-        let top = if reins.gallop { Self::MAX_SPEED } else { Self::TROT } * reins.throttle.clamp(0.0, 1.0);
+        // A laden wagon is slower to get going and to stop, and the horse can't gallop as hard.
+        let load = self.load.clamp(0.0, 1.0);
+        let light = 1.0 - 0.45 * load;
+        let top = if reins.gallop { Self::MAX_SPEED * (1.0 - 0.3 * load) } else { Self::TROT * (1.0 - 0.15 * load) } * reins.throttle.clamp(0.0, 1.0);
         let (goal, limit) = if reins.brake > 0.05 {
             if self.speed > 0.3 {
                 let force = Self::MIN_BRAKE_FORCE_RATIO + (1.0 - Self::MIN_BRAKE_FORCE_RATIO) * ratio;
-                (0.0, Self::MAX_FWD_DECEL * force * reins.brake)
+                (0.0, Self::MAX_FWD_DECEL * (1.0 - 0.25 * load) * force * reins.brake)
             } else {
                 (Self::MAX_REVERSE * reins.brake, 2.0)
             }
         } else if top > self.speed {
             let force = 1.0 - ratio.powi(Self::FWD_FORCE_SPEED_EXP);
-            (top, Self::MAX_FWD_ACCEL * force.max(Self::MIN_FWD_FORCE_RATIO))
+            (top, Self::MAX_FWD_ACCEL * light * force.max(Self::MIN_FWD_FORCE_RATIO))
         } else {
             (top, Self::COAST)
         };
@@ -216,6 +221,32 @@ mod hitch_tests {
             }
             assert!(trailer.pose.body.abs() < 0.002 && trailer.pose.yoke.abs() < 0.002);
         }
+    }
+
+    #[test]
+    fn a_load_slows_the_horse_but_does_not_stop_it() {
+        let run = |load: f32| {
+            let mut d = Draft { load, ..Default::default() };
+            let go = Reins { throttle: 1.0, gallop: true, ..Default::default() };
+            for _ in 0..60 {
+                d.step(go, 1.0 / 60.0);
+            }
+            let early = d.speed;
+            for _ in 0..1800 {
+                d.step(go, 1.0 / 60.0);
+            }
+            let top = d.speed;
+            let mut stop = 0;
+            while d.speed > 0.1 && stop < 6000 {
+                d.step(Reins { brake: 1.0, ..Default::default() }, 1.0 / 60.0);
+                stop += 1;
+            }
+            (early, top, stop)
+        };
+        let (empty, half, full) = (run(0.0), run(0.5), run(1.0));
+        assert!(empty.0 > half.0 && half.0 > full.0 && full.0 > 1.0, "{empty:?} {full:?}");
+        assert!(empty.1 > half.1 && half.1 > full.1 && full.1 > 9.0, "{full:?}");
+        assert!(full.2 < 400, "{full:?}");
     }
 
     #[test]

@@ -1,0 +1,21 @@
+# Settings, read again whenever this file changes. The hotkey goes into viper.toml, one folder up:
+# [keys] with horse_cart = "RightAlt" (that is what it is if you say nothing).
+
+[mod]
+debug = false
+
+# The wagon's look, in the models folder beside this file, and where it sits on the hidden vehicle that
+# carries it (right, forward, up, in metres).
+cart_glb = "Cart06Full.glb"
+cart_model = "caddy"
+cart_mesh_offset = "0.051,-1.784,-0.157"
+
+# The horse, and where it stands.
+cart_horse_model = "crm_horse_generic_m_00"
+cart_horse_offset = "0,2.34,0.45"
+
+# RDR2's way of sitting and holding the reins (false: the game's own way of driving).
+cart_driver = true
+
+# Seconds a full turn of the steering takes with the A and D keys.
+cart_steer_time = 1.0

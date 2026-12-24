@@ -11,7 +11,7 @@ machine on 2026-12-20; addresses and offsets are for the Xbox build of GTA VI 1.
 - Port **the Holo mod**, not the separate "vicepeds" work.
 - **Never modify Windows-side files.** The Windows drives are mounted read-only; treat them as
   reference only.
-- Only the four HoloFlow runtime files in `model/defaults/models/` are included. Keep the raw PMX,
+- Only the four HoloFlow runtime files in `mods/holo-player-skin/defaults/models/` are included. Keep the raw PMX,
   alternate models, saves, logs and backups out of Git.
 - **Back up before overwriting** anything (models, settings).
 - **Publish nothing** (no pushes, no releases) unless the user asks.
@@ -25,20 +25,172 @@ machine on 2026-12-20; addresses and offsets are for the Xbox build of GTA VI 1.
 
 ---
 
+## 0.1 State since 2026-12-23: four mods, exact bones, physics, a style of her own (read this first)
+
+Where this section and the older ones differ, this one is right.
+
+**Four mods**, each its own library with its own copy of the engine: `mods/holo-player-skin` (Holo on
+Lucia), `mods/lawrence` (Lawrence on Jason), `mods/horse-cart` (the wagon), `mods/merchants-road` (trading,
+music; needs horse-cart). Shared code is in `crates/holo-kit`, and what the mods say to each other in
+`crates/wagon-api` (a versioned C table plus a few PengVIn events). `./install.sh [names]` builds and
+installs. `model/` is the old single mod, kept as an unshipped tool. Engine switches are per library: a mod
+that needs one sets it itself (the wagon needs `NATIVE_ROOM_SCALE` 8, or its mesh is refused).
+
+**Exact bones** (`holo-sdk/crates/viper/src/skin_slots.rs`). The game skins a whole character from one list
+of 3x4 matrices, one per skeleton bone that any outfit part names (380 for Lucia), filled in by
+`0x0534_DBA0` (rcx skeleton, rdx list, r8d count, r9 bone numbers) just before drawing. Re-pointing a
+part's palette later changes nothing. So every joint of ours gets a palette slot of its part, and right
+after that function returns we overwrite the matrix behind it: `M` = how the bone moved from the rest pose,
+in object space. That gave exact arms and legs, half-way and twist bones for elbows, shoulders, hips, knees
+and forearms, and free bones for physics; `joint_fix`, the helper weights and the old hair code are off in
+this mode (toml `skin_exact`, on). The rest pose faces the other way (X and Y negated) from the live one.
+
+**From a distance** (`far_tables` in `native_mesh.rs`). Every part of an outfit has four levels: near, middle, a
+simpler middle, far. All four have to lead to our mesh, or from about 14 m on she turns into Lucia's simple
+body with Holo's colours: the drawable copy's further LOD pointers, MID and LOW in the outfit's list, and the
+bone tables. Those stand one after the other in a single table; `*(render data + 0xA0)` holds four `u16`
+beginnings per part, `render data + 0xB8` the number of matrices the game fills per level (380, 369, 190, 112;
+built by `0x027B_AC00`). We set all four to the near one's, every frame, and put them back on `restore`.
+
+**Memory for bodies** (`piece_room`, `release_private` in `native_mesh.rs`). The game's own pool for meshes is
+small and it ends itself (int3 at `0x1_4221_9650`) when that runs out: that was the crash at the fifth change
+of outfit. Bodies now give their memory back and the next one takes it again, in fixed sizes, half a second
+later at the earliest. A piece always goes by its full size in the buffer's own record, however little of it
+is filled: the renderer can still hold an earlier view of the same memory, and with exact sizes half of her
+flickered in and out after changing from a small outfit to a bigger one (runs 273 to 278).
+
+**Plain helper textures** (`Game::plain_texture` in `textures.rs`). The one-colour normal, gloss and surface maps
+are made once and kept. Freed and made again with every outfit, the 4 x 4 pixel maps got each other's memory, and
+the renderer went on showing what was there before: with the gloss map's grey as normal map she looked as if she
+stood in the shade, lit from the wrong side (about one change in five; never the first outfit after loading).
+
+**Physics** (`chains.rs`, toml `physics`, `tail_sway`). Joints in the `.glb` named
+`phys_<hair|tail|ear|cloth|pouch>_<name>_<k>` plus a weightless `..._end` are chains; nothing else is
+needed. Fixed 120 Hz, in the character's own space, no world coordinates. `tools/phys_rig.py` adds the
+chains to HoloFlow. A tail over a skirt lies on it with some air (`off_the_skirt`, `SKIRT_*`). Try changes without the game: `tests/chains` runs the solver on her recorded motion
+(toml `record_motion = true` writes `motion.f32` to the data folder).
+
+**Her tail's own movements** (`Tails`, `Wag`, `tail_pose` in `chains.rs`, toml `own_tail`). Recorded passages of the
+real Holo's tail from the VR game (`HoloTail.anim` beside the models, made by `tools/holo_tail_anim.py`, which also
+turns passages held to one side back behind her: private, never in git) are the tail's style; the springs only
+add what her own movement does to it. Every passage has a mood: usual (rests, swishes now and then), happy,
+restless, low, high. The expression chosen in the menu picks it (`mood_of` in `style.rs`), and about once a minute
+she is happy for no reason. Less of it while she runs, none in a car. Without the file the tail sways a little as
+before (`tail_sway`). Three things made it look pinched and off centre at first: each piece was turned by itself,
+so neighbours were twisted against each other (now each is turned from the one before); the first piece swung with
+the rest although it grows out of her back; and "straight back" was taken from the curl the tail is modelled in.
+
+**The tail's skin** (`tail_skin.rs`, toml `tail_body`). On loading, the tail's painted weights are replaced: every
+point follows a smooth curve through the joints, by three bones at a time, and the fur is made 1.3 times as thick.
+The model files stay as they are.
+
+**On bikes, scooters, quads** (`Lap`, `Field`, `rope` in `chains.rs`; `crates/holo-kit/src/shape.rs`). Nothing is known
+or set per vehicle. When she gets on a model for the first time, `shape.rs` looks it over with the game's own rays,
+from above and below on a 5 cm grid (vehicles only, flag 2; naming her as the one to ignore ignores her vehicle
+too), adds the wheels, which rays miss, from the bones `wheel_*`, and turns that into distances on a grid
+(`Field`). Her body is fixed to the vehicle, so the grid moves with it. The tail is a rope there: weight, drag that
+grows with the square of the speed (at 10 m/s about its weight), gusts, stiffness, friction where it lies on
+something. The skirt's front goes over her thighs, past the knees, and falls; at the sides sooner; she sits on the
+back. Both keep out of the vehicle. `style.rs` asks the game whether the model is a motorbike, bicycle, quad or
+jet ski (IS_PED_ON_ANY_BIKE says no to a bicycle). In the rope, too few passes and any push without a counter-push
+set it swinging for ever. Try it offline: record a ride (`private/ride-run.sh`, toml `record_motion`), then
+`chains mesh ... ride=1 seat=shape_*.txt` and draw it on the real mesh (`private/work/tmp/show.py`). In the game: toml
+`debug = true`, `debug_native = "ride:0x736d06980a834213"` puts her on that vehicle, `ride:?` logs them all.
+
+**Her own way of moving** (`loco.rs`, `crates/holo-kit/src/style.rs`, toml `own_style`). Only what is drawn
+changes: her clips turn the upper body, both legs are solved back to the game's feet. The clips
+(`HoloStyle.anim` beside the models, made by `tools/holo_loco_anim.py`) come from the game and the VR game:
+private, never in git. It stands aside in vehicles, water, falls, cutscenes, with a weapon (arms), and
+whenever the game has her lean on or handle something.
+
+**Fingers** (`Source::Joint`, `fingers` in `skin_slots.rs`). Joints of a model named like the game's finger bones
+(`SKEL_<L|R>_Finger00` to `43`) bend as those do, each about the middle of her own finger; the knuckles sit where
+the game's are, so her hand closes round what the game puts in it. Before, they were stiff extras riding on
+the hand. Nothing has to be set.
+
+**Things she holds** (`HELD` in `style.rs`). The game hangs a bottle or the phone on its own hand, and her own way of
+moving took the arm elsewhere: the thing floated beside her. While the game says there is something in either
+hand, or that she carries something, the arms are the game's; legs and body stay hers.
+
+**Face** (`face_morph.rs`, the menu's *Facial expression*, toml `facial_preset`). Her mesh doesn't hang on the
+game's face bones, so posing those did nothing. Now two things move her own face shapes (`.morph` beside the
+model): the game's face, read from its face bones each frame (`read_face`; measured on the selfie camera's seven
+faces), and the expression chosen in the menu (`EXPRESSIONS`), which stays until another is chosen while she goes
+on blinking and talking. Every model uses one set of shape names (`Ch`); what one lacks is left out, and the menu
+offers only what the model can show. `tools/vr_holo_rig.py ... --morph-only` makes the file for the VR
+models, `tools/pmx_face_shapes.py` adds the missing shapes to the MMD ones. Old files still work, with less in them.
+
+**Another voice** (`crates/holo-kit/src/voice.rs`). Every spoken line in the game's archives is one uncompressed
+block of Opus packets. If `mods/voice/Holo.voice` is in Holo's data folder, its blocks (same size, same packets) are
+laid over the game's while it reads them, through PengVIn's file watcher; no game file changes. It follows
+`enabled`, so plain Lucia has her own voice; toml `voice = false` turns only that off. The file isn't part of the
+mod and must never be: it is made at home. The format is at the top of `voice.rs`. Lines in cutscenes are mixed
+with everything else and aren't covered. Paused since 2026-12-24; the notes are in `private/voice/VOICE_HANDOFF.md`.
+
+**The dark spot on her head** (`p_uv` in `native_mesh.rs`). The game lays details of the original's bare skin over
+whatever is drawn with her body, by the mesh's own texture coordinates, from 0 to 1 only. One of them landed in
+the hair on Holo's sheet. Our coordinates are therefore written one sheet to the side (u - 1): her texture repeats
+and looks the same there, the game's details don't.
+
+**Models.** `HoloPhys` = HoloFlow with chains and clean hair normals; `HoloBest` = that, polished
+(`tools/holo_polish.py`: straight seams, thin cords, 4096 atlas). Matte cloth and hair: the surface
+map on sampler `c1c01cc4` is plain green (red = light shining through and gloss, green = roughness; toml
+`native_surface`).
+
+**Outfits.** L (her menu; F3 is PengVIn's performance display, F4 and F6 to F9 are Kerosene's), then *Outfit*: `HoloBest`, `HoloDress` (second
+VR game), `HoloBakery` (first VR game, apron), `HoloTravel` (first VR game, the travelling clothes; `HoloBest` is the MMD
+model's). The three VR ones are private; `tools/vr_holo_rig.py` (`dress`, `bakery`, `travel`) makes them
+from the glbs in `private/work/understand/vr2-holo/`. The game's shoulders are 4 cm lower than the VR model's:
+the head has to come down with them, or the neck gets long. A change of outfit takes about two seconds in
+which she isn't drawn (the game is redoing Lucia without her hair). Skirt columns are `cloth` chains round the hips (40
+joints there at most).
+
+**Tested in the game on 2026-12-23** (hidden runs 151 to 173): Holo alone, all four together, the wagon with
+both on the bench, the trading menu, changing outfits, wagon in the dress, the cart with plain Lucia,
+Lawrence as the player. Not tested: long play, weapons, swimming, cutscenes, dying, stairs, switching leads by
+the game's own wheel, buying and selling again after the split.
+Runs 175 to 193 (same evening): thirteen bodies in one session with all four mods, the three VR outfits near
+and far (3 to 45 m), the tail over both skirts, the menu on L, the setup as installed.
+
+Runs 202 to 205 and 230 to 234 (same evening): hands folded on a railing, the selfie poses in three outfits, the
+phone in her hand standing and walking, every expression, the menu picking them, the selfie camera's faces,
+Lawrence unchanged. Run 260: her spoken lines exchanged (a tone instead of her voice). Not tested: a bottle in her
+hand, Lawrence's expressions (he has no menu key). Selfie from the keyboard: up, right, right, Enter, then C; right =
+next face, mouse wheel = pose.
+
+Runs 262 to 286 (2026-12-24): the dark spot (gone in all four outfits, from both sides), her tail's own movements
+standing and with each mood, the white dress on a BMX and a sport bike, the bakery dress on a cruiser, sixteen
+changes of outfit in a row (whole and lit every time). Scripts: `private/ride-run.sh`, `spot-run.sh`, `chain-run.sh` (outfits one after the other).
+Runs 290 to 309 (same day, after the user's remarks): the tail as a rope and the loose skirt on a scooter, a BMX, a
+sport bike, a big motorbike and a quad. Not tested: jet skis, a passenger behind her (the tail would go through them).
+
+**Known oddities.** Now and then a phone hangs in the air about 1.5 m from the player: a person the game keeps
+there unseen (model 0xb7b4fc806678d5d2) holds it. Plain Lucia's shirt front is missing up close even with none
+of our mods on. A leg can still show at the back hem of a skirt for a moment in a sprint.
+
+**The machine's limits.** 30 GB of memory, `/tmp` is in memory, 16 GB on the card, of which a run takes about
+11. On 2026-12-23 Linux killed the desktop app for lack of memory, and later garbage showed on the desktop
+during a run. So: one heavy thing at a time, big work in `private/work/`, runs at 1920x1080 only
+(`private/ghost.sh` checks both kinds of memory first). `private/shrink.py` turns old shots into JPEGs.
+
+**Testing** without touching the user's screen: `private/ghost.sh bash private/play.sh N` (hidden desktop,
+own keyboard; KEYS, MODS, MODEL, GO, SHOTS by environment), then `private/sheet.py`. Settings and what is
+switched on are put back afterwards. Still tell the user, since the graphics card is shared.
+
 ## 1. Where things are
 
 | What | Where |
 |---|---|
 | This repo (git, branch `master`) | `~/Holo-PengVIn` |
 | Release source on Windows (read-only reference) | GitHub `unclesam69/Holo-Player-Skin` v1.0.0-beta.1, commit 952abf9; imported unchanged as commit `a7f7842` |
-| Game | `/run/media/william2/Nvme/gta6/GTA6.Xbox.v1.0.2.1/game_scarlett_master.exe` (from `~/.config/PengVIn/config.toml`) |
+| Game | `/run/media/<user>/Nvme/gta6/GTA6.Xbox.v1.0.2.1/game_scarlett_master.exe` (from `~/.config/PengVIn/config.toml`) |
 | PengVIn binary | `~/.local/share/PengVIn/current/pengvin` |
 | Installed mod | `~/.local/share/PengVIn/mods/holo-player-skin` (enabled in `mods/state.toml`; backup `state.toml.bak-holo`) |
 | Mod data: settings and models | `~/.local/share/PengVIn/mods/.pengvin/data/holo-player-skin/mods/` (`viper_model_replacement.toml`, `models/`) |
 | Mod log | `~/.local/share/PengVIn/mods/.pengvin/logs/holo-player-skin.log` |
 | Run logs and screenshots | `~/.local/state/PengVIn/runs/<run>.log` and `<run>.shots/` |
 | Save backup taken before the port | `~/.local/share/PengVIn/saves-backup-before-holo-20261220` |
-| Original MMD model | `/run/media/william2/ssd (sata 2)/Apps/mate engine/MMD Spice Wolf  VR Holo (Ske7ch)/Holo PantsVer (Original Size).pmx` |
+| Original MMD model | `/run/media/<user>/ssd (sata 2)/Apps/mate engine/MMD Spice Wolf  VR Holo (Ske7ch)/Holo PantsVer (Original Size).pmx` |
 | PMX→glb converter scratch copy (used by `tools/full_detail.py`) | `/tmp/claude-1000/s/675714543348/scratchpad/conv` (`prepare.py` patched for backslash texture paths, its texture check commented out; `pmx.py` checks the PMX's SHA-256). **Scratch: may be wiped; it was copied from the release's converter.** |
 | Backups of earlier model variants | `private/bak-face/` (`.bighead`, `.mmdhead`, toml before hair-off), `private/bak-hairweights/`, toml `.bak-before-full`, `.bak-before-smoothbody` |
 
@@ -106,7 +258,7 @@ python3 tools/full_detail.py CONV_DIR "Holo PantsVer (Original Size).pmx" models
 
 - **Mod ABI v1** (`pengvin-mod` crate, `declare_mod!`, the `NativeMod` trait). The host gives the
   mod logging, memory access (writes notify VRAM), hooks and GPU extras.
-- **Hooks** (`model/src/pengvin.rs`):
+- **Hooks** (`crates/holo-kit/src/glue.rs`, `skin_hook.rs`):
   - `hooks.stage_entry` on the game's cheat-input handler, `CHEAT_PROCESS_PAD_INPUT` at RVA
     `0x01BAE8B0`, using its first 7 prologue bytes.
   - `hooks.stage_call` at `STREAMED_MOVIE_CREATE_CALL` → `GFX_CREATE_MOVIE`, for early

@@ -14,6 +14,7 @@
 //! `cart_horse_offset = "right,forward,up"` (metres, in the cart's frame),
 //! `cart_horse_follow = "set" | "task"` (how the horse is kept at the hitch).
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -57,7 +58,7 @@ fn with_queue<R>(f: impl FnOnce(&mut Vec<QueuedCall>) -> R) -> R {
     r
 }
 
-fn queue(hash: u64, args: Vec<u64>) {
+pub(crate) fn queue(hash: u64, args: Vec<u64>) {
     with_queue(|q| q.push(QueuedCall { hash, args }));
 }
 
@@ -84,25 +85,25 @@ pub fn take_queued() -> Vec<QueuedCall> {
 }
 
 // Hashes from the game's native table (ViceHook SDK's natives.h for GTA VI 1.0.2.1).
-const SET_ENTITY_NO_COLLISION_ENTITY: u64 = 0x7DDC3C721FC840F9; // (Entity, Entity, BOOL)
+pub(crate) const SET_ENTITY_NO_COLLISION_ENTITY: u64 = 0x7DDC3C721FC840F9; // (Entity, Entity, BOOL)
 const SET_ENTITY_COLLISION: u64 = 0xF6BAC47309907DF6; // (Entity, BOOL on, BOOL keep physics, BOOL)
-const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268240B607556B2; // (Ped, BOOL)
-const SET_ENTITY_INVINCIBLE: u64 = 0x3BD903475A3C78C9; // (Entity, BOOL)
+pub(crate) const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268240B607556B2; // (Ped, BOOL)
+pub(crate) const SET_ENTITY_INVINCIBLE: u64 = 0x3BD903475A3C78C9; // (Entity, BOOL)
 const SET_PED_KEEP_TASK: u64 = 0xF043FD1068E2C789; // (Ped, BOOL)
-const SET_PED_CAN_RAGDOLL: u64 = 0xA95AB1D54ED7C88F; // (Ped, BOOL)
+pub(crate) const SET_PED_CAN_RAGDOLL: u64 = 0xA95AB1D54ED7C88F; // (Ped, BOOL)
 const SET_PED_CAN_RAGDOLL_FROM_PLAYER_IMPACT: u64 = 0x16F545DA2066C11A; // (Ped, BOOL)
 
-const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F179E0F2F92ADD; // (Entity, BOOL)
+pub(crate) const SET_ENTITY_CAN_BE_DAMAGED: u64 = 0x46F179E0F2F92ADD; // (Entity, BOOL)
 const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x5A5BA7E8701DD98A; // (Ped)
 const SET_ENTITY_ROTATION: u64 = 0x0121BBE16337CEB2; // (Entity, Vector3 pitch roll yaw, int order, BOOL)
 const SET_VEHICLE_GRAVITY: u64 = 0x588ADBCC60B33179; // (Vehicle, BOOL)
 const SET_CONTROL_VALUE_NEXT_FRAME: u64 = 0x045C4FA1175DA798; // (int pad, Hash control, float)
 
-fn h(e: ScriptHandle) -> [u64; 2] {
+pub(crate) fn h(e: ScriptHandle) -> [u64; 2] {
     e.0
 }
 
-fn args(parts: &[&[u64]]) -> Vec<u64> {
+pub(crate) fn args(parts: &[&[u64]]) -> Vec<u64> {
     parts.iter().flat_map(|p| p.iter().copied()).collect()
 }
 
@@ -135,6 +136,8 @@ pub struct Settings {
     /// Scripted tests only: the vehicle gets its velocity a frame late, and every other 5 s the old
     /// full correction (it must shake then, and only then).
     pub test_late: bool,
+    /// Scripted tests only (`cart_test_lag`): the harness a frame behind for four seconds in eight.
+    pub test_lag: bool,
     /// RDR2's driver animation on the player (`cart_driver = false` keeps the game's own pose).
     pub driver: bool,
 }
@@ -155,6 +158,7 @@ impl Default for Settings {
             test_road: false,
             test_drive: false,
             test_late: false,
+            test_lag: false,
             driver: true,
         }
     }
@@ -198,6 +202,7 @@ impl Settings {
         self.test_road = get("cart_test_road").map(unq).as_deref() == Some("true");
         self.test_drive = get("cart_test_drive").map(unq).as_deref() == Some("true");
         self.test_late = get("cart_test_late").map(unq).as_deref() == Some("true");
+        self.test_lag = get("cart_test_lag").map(unq).as_deref() == Some("true");
         self.driver = get("cart_driver").map(unq).as_deref() != Some("false");
         if let Some(v) = get("cart_autospawn").map(unq).and_then(|v| v.parse().ok()) {
             self.autospawn = v;
@@ -216,6 +221,10 @@ impl Settings {
 #[derive(Default)]
 pub struct HorseCart {
     pub settings: Settings,
+    /// What the wagon carries, 0 to 1 (`merchant.rs`).
+    pub load: f32,
+    /// How much of it there is to see, in eighths of a full bed.
+    pub cargo: u8,
     autospawned: bool,
     alive_for: f32,
     cart: Option<ScriptHandle>,
@@ -300,6 +309,8 @@ struct Drive {
     hands: Option<[[f32; 3]; 2]>,
     /// The horse won't go on: water, a drop or a wall ahead (or, backing up, behind).
     refused: bool,
+    /// For how many frames running it has seen something ahead.
+    doubt: u32,
     /// How much longer it stays refused, so that it doesn't dither.
     balk: f32,
     /// How long the wagon has hardly moved for its speed, and where the vehicle was last frame.
@@ -337,6 +348,19 @@ fn quat_rows(q: [f32; 4]) -> [[f32; 3]; 3] {
         [2. * (x * y + z * w), 1. - 2. * (x * x + z * z), 2. * (y * z - x * w)],
         [2. * (x * z - y * w), 2. * (y * z + x * w), 1. - 2. * (x * x + y * y)],
     ]
+}
+
+/// See [`HorseCart::bench`].
+#[derive(Clone, Copy)]
+pub struct Bench {
+    pub cart: ScriptHandle,
+    pub at: Vec3,
+    pub right: Vec3,
+    /// The player sits at the reins (and isn't getting on or off).
+    pub driven: bool,
+    pub speed: f32,
+    /// How the wagon throws its people: side, fore, backing up.
+    pub lean: [f32; 3],
 }
 
 /// The model written into the cart vehicle's body (every vehicle of that model shares it).
@@ -377,6 +401,15 @@ struct CartMesh {
     asset: Option<viper::glb::GlbAsset>,
     bound_n: usize,
     spy_report: bool,
+}
+
+const CADDY: u64 = 0x7859_cdc2_6928_ce2d;
+
+/// The shader of `drw` to draw the wagon with. On the close caddy body, shader 10 samples the atlas
+/// without the stock vehicle detail pattern. Lower LODs use a different table.
+fn atlas_shader(drw: usize, caddy: bool) -> Option<u16> {
+    let diffuse = viper::native_vehicle::diffuse_shaders(drw);
+    if caddy && diffuse.contains(&10) { Some(10) } else { diffuse.first().copied() }
 }
 
 impl CartMesh {
@@ -669,8 +702,7 @@ impl CartMesh {
             }
         }
         // Road wheels stream separately from the body. Retry for late or reloaded LODs.
-        const CADDY: u64 = 0x7859_cdc2_6928_ce2d;
-        if model == CADDY && !self.swaps.is_empty() && (self.wait <= dt || self.wait as u32 != (self.wait - dt) as u32) {
+        if model == CADDY && !self.swaps.is_empty() && (self.wait <= dt || (self.wait * 10.0) as u32 != ((self.wait - dt) * 10.0) as u32) {
             for wheel in viper::native_vehicle::caddy_wheel_drawables(veh) {
                 let hid = viper::native_vehicle::hide_geometries(wheel);
                 if !hid.is_empty() {
@@ -693,14 +725,7 @@ impl CartMesh {
             let sw = &self.swaps[self.bound_n];
             self.bound_n += 1;
             let drw = sw.drawable();
-            let diffuse = viper::native_vehicle::diffuse_shaders(drw);
-            // On the close caddy body, shader 10 samples the atlas without the
-            // stock vehicle detail pattern. Lower LODs use a different table.
-            let shader = if self.atlas && model == CADDY && diffuse.contains(&10) {
-                Some(10)
-            } else {
-                diffuse.first().copied()
-            };
+            let shader = atlas_shader(drw, self.atlas && model == CADDY);
             for (mi, gi) in sw.host_slots() {
                 if self.atlas || !viper::native_vehicle::geometry_shader_has_diffuse(drw, mi, gi) {
                     if let Some(sidx) = shader {
@@ -749,6 +774,36 @@ fn blend_for(speed: f32) -> f32 {
 impl HorseCart {
     pub fn is_out(&self) -> bool {
         self.cart.is_some() || self.spawning
+    }
+
+    /// Where the wagon stands, and how fast it goes.
+    pub fn place(&self, g: &Game<'_>) -> Option<(Vec3, f32)> {
+        let at = g.entity_from_handle(self.cart?).ok()?.position().ok()?;
+        Some((at, self.drive.draft.speed))
+    }
+
+    /// What whoever sits beside the driver has to know.
+    pub fn bench(&self, g: &Game<'_>) -> Option<Bench> {
+        let cart = self.cart?;
+        let ent = g.entity_from_handle(cart).ok()?;
+        let on = g.player().ok()?.vehicle().ok().flatten().and_then(|v| v.handle().ok()) == Some(cart);
+        Some(Bench {
+            cart,
+            at: ent.position().ok()?,
+            right: ent.basis().ok()?[0],
+            driven: on && self.drive.mount.is_none() && !self.drive.halt,
+            speed: self.drive.draft.speed,
+            lean: self.drive.lean,
+        })
+    }
+
+    /// The other half of the bench is the vehicle's passenger seat: moves it there.
+    pub fn ready_bench(&mut self, cart: &viper::Entity<'_>) -> bool {
+        /// Between the middles of the two seats. (0.613 in RDR2, where elbows are narrower.)
+        const GAP: f32 = 0.68;
+        cart.as_vehicle()
+            .and_then(|v| viper::native_vehicle::vehicle_ptr(&v))
+            .is_some_and(|veh| self.mesh.seat.pair(veh, GAP).is_some())
     }
 
     /// The key: brings a horse and cart in front of the player, or sends them away.
@@ -1026,12 +1081,20 @@ impl HorseCart {
             let (mut z, mut at, mut step) = (stands, near, near);
             // How far ahead of the horse's middle it is clear.
             let mut free = f32::MAX;
+            let mut why = String::new();
             loop {
-                match ground_at(from + dir * at, z) {
-                    Some(n) if n - z < 0.12 + 0.35 * step => z = n,
-                    _ => {
+                let spot = from + dir * at;
+                match viper_rt::engine::ground_z(Vec3::new(spot.x, spot.y, z + 1.6)) {
+                    Some(n) if z - n < 1.5 && n - z < 0.12 + 0.35 * step => z = n,
+                    // Far off there may be no ground yet because the game hasn't loaded it.
+                    None if at > 8.0 => {}
+                    n => {
                         d.refused = true;
                         free = at - step;
+                        why = match n {
+                            Some(n) => format!("the ground goes {:+.2} m in {step:.1} m, {at:.1} m ahead", n - z),
+                            None => format!("no ground {at:.1} m ahead"),
+                        };
                     }
                 }
                 if d.refused || at >= far {
@@ -1050,8 +1113,17 @@ impl HorseCart {
                     if let Ok(Some(hit)) = g.raycast(chest, to, viper::query::Hits::MAP, None) {
                         d.refused = true;
                         free = free.min((hit.position - chest).length());
+                        why = format!("something solid {free:.1} m ahead");
                     }
                 }
+            }
+            // One odd look is not enough, however near: what is really there was seen from further off.
+            d.doubt = if d.refused { d.doubt + 1 } else { 0 };
+            if d.refused && !was && d.doubt < 4 {
+                d.refused = false;
+            }
+            if d.refused && !was {
+                viper::log!("horse_cart: ahead of ({:.0}, {:.0}): {why}", from.x, from.y);
             }
             // Its mind made up, it stops for a moment even if the way looks clear again.
             d.balk = if d.refused { d.balk.max(0.5) } else { (d.balk - dt).max(0.0) };
@@ -1080,6 +1152,7 @@ impl HorseCart {
         }
 
         let (rein, yoke) = (d.draft.rein, d.draft.yoke);
+        d.draft.load = self.load;
         let turn = d.draft.step(reins, dt);
         let swing = d.draft.yoke - yoke;
         if d.pivot.is_some() && swing.abs() > 1e-4 {
@@ -1271,6 +1344,10 @@ impl HorseCart {
         let pull = ((d.draft.accel - 0.8) / 2.5).max((d.slope - 0.05) / 0.1);
         let step = gaits.as_ref().filter(|_| skel != 0).and_then(|g| {
             let (pose, much) = g.step(&mut d.walk, speed, (turn + d.draft.yoke - yoke) / dt, pull, dt)?;
+            // Standing, it is the game's: it looks about and tosses its head.
+            if much < 0.01 {
+                return None;
+            }
             crate::driver::set_horse(skel, &g.bones, pose.tilted(d.slope.atan2(1.0)), much, &idx)
         });
         let walks = step.is_some();
@@ -1302,12 +1379,20 @@ impl HorseCart {
                 .collect::<Vec<_>>()
         });
         // The horse's bones are as they were last drawn: the next frame shows them one step further
-        // (at a gallop the head bobs by centimetres in that time). RDR2's gaits are this frame's own.
+        // (at a gallop the head bobs by centimetres in that time). RDR2's gaits are this frame's own,
+        // but the harness is written over the buffer the last frame is still drawn from, so it would
+        // show a step before the horse does and sink into its back: it gets the last frame's pose.
+        let hold = !self.settings.test_lag || (d.test_for / 4.0) as usize % 2 == 1;
+        if self.settings.test_lag && walks {
+            viper::log!("harness: held {hold}");
+        }
         let harness = harness.map(|now| {
             let ahead = if !walks && d.harness_was.len() == now.len() {
                 now.iter().zip(&d.harness_was).map(|(a, b)| {
                     core::array::from_fn(|i| core::array::from_fn(|k| a[i][k] + (a[i][k] - b[i][k]).clamp(-0.08, 0.08)))
                 }).collect()
+            } else if walks && hold && d.harness_was.len() == now.len() {
+                d.harness_was.clone()
             } else {
                 now.clone()
             };
@@ -1324,6 +1409,7 @@ impl HorseCart {
             body: 0.0,
             yoke: d.draft.yoke,
             pivot: [at[0], at[1]],
+            cargo: self.cargo,
         };
         // The reins end in her hands, or are tied to the footboard.
         let held = if driving && d.seated > 0.0 { crate::driver::hands() } else { None };
@@ -1408,7 +1494,7 @@ impl HorseCart {
             let place = me.position().unwrap_or(origin) - origin;
             let place = [place.dot(wr), place.dot(wf), place.dot(wu)];
             let facing = wrap_angle(me.heading().unwrap_or(0.0) - d.heading);
-            if d.mount.is_none() && !driving && speed.abs() < 0.3 && place[0].hypot(place[1]) < 5.0 && place[2].abs() < 2.5 {
+            if d.mount.is_none() && !driving && speed.abs() < 0.3 && place[0].hypot(place[1]) < 7.5 && place[2].abs() < 2.5 {
                 let enter = viper::controls::ENTER;
                 if viper::controls::just_pressed(g, enter) {
                     // The way up that starts nearest to where and how she stands.

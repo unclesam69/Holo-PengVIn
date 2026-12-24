@@ -50,6 +50,11 @@ pub(crate) fn remove_game_detour(rva: u32) -> bool {
     unsafe { host.hooks().remove_detour(host.title_base() + rva as usize) }
 }
 
+/// The mod's data folder, once PengVIn has started the mod.
+pub(crate) fn data_dir() -> Option<&'static str> {
+    host_ref().map(|h| h.data_dir())
+}
+
 fn host_ref() -> Option<&'static Host> {
     let h = HOST.load(Ordering::Acquire);
     // SAFETY: `HOST` holds the address of the mod's `Host`, alive until `shutdown` clears it.

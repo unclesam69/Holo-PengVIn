@@ -1,0 +1,31 @@
+# The four mods and the code they share. `holo-sdk` (the engine) and `model` (the old all-in-one mod,
+# kept as a development tool) are workspaces of their own.
+[workspace]
+resolver = "2"
+members = ["crates/*", "mods/*"]
+exclude = ["holo-sdk", "model", "third_party", "private", "package", "tools"]
+
+[workspace.package]
+edition = "2021"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[workspace.dependencies]
+holo-kit = { path = "crates/holo-kit" }
+wagon-api = { path = "crates/wagon-api" }
+viper = { path = "holo-sdk/crates/viper" }
+viper-rt = { path = "holo-sdk/crates/viper-rt" }
+pengvin-mod = { path = "third_party/pengvin-mod" }
+
+# Every mod is a library of its own with its own copy of the engine: a panic must unwind, so that it
+# never crosses into the game.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+strip = true

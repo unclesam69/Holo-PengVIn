@@ -1,0 +1,6 @@
+name = "Lawrence"
+version = "1.0.0"
+author = "unclesam69"
+description = "Play as Lawrence in place of Jason in story mode. Needs his model in the mod's data folder."
+library = "liblawrence.so"
+enabled = false

@@ -1,0 +1,6 @@
+name = "Horse and Cart"
+version = "1.0.0"
+author = "unclesam69"
+description = "RDR2's horse and wagon to drive, for any character (RightAlt). Needs the wagon's files in the mod's data folder."
+library = "libhorse_cart.so"
+enabled = false

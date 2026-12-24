@@ -1,0 +1,43 @@
+# Settings, read again whenever this file changes. Hotkeys go into viper.toml, one folder up:
+# [keys] with menu, toggle, status or restore_all = "F9" (none has a key if you say nothing).
+
+[mod]
+enabled = true
+# His model, in the models folder beside this file, with its .tex and .morph.
+model = "KraftJason.glb"
+native_mesh = true
+debug = false
+native_multi = true
+# Native swap layout (Jason): whole head on the body part (its shader draws hair/face right),
+# everything else on the old head part with exact bones in spare palette slots.
+native_head_all_body = true
+native_face_comp = "@Head"
+native_spare_slots = 34
+native_ch31 = 1
+native_avoid = 0
+native_spare_all = true
+native_flat = 3
+native_color_mask = 3
+native_shared_detail_flat = 15
+native_lower_mirror = 0
+native_lower_fill = ""
+native_sticky_link = false
+native_link_instance = false
+native_spare_face = true
+native_face_fit = true
+native_mips = true
+native_retarget_arms = false
+native_arm_comp = "@L_Forearm"
+native_pin = "Head=@Head,Spine3=@L_Forearm,Spine2=@L_Forearm,Spine=@L_Forearm,L_Clavicle=@L_Forearm,R_Clavicle=@L_Forearm,Hips=1,L_Thigh=5,R_Thigh=5,L_Calf=7,R_Calf=7,L_Foot=7,R_Foot=7,L_Toe=7,R_Toe=7"
+native_keep_palette = false
+native_spare_low = true
+
+# Private mesh room above the outfit part's own buffers for a mesh with more triangles.
+native_room_scale = 8
+# Damped motion for weighted hair. Leave the separate head-only strand solver off.
+hair_sway = true
+hair_physics = false
+native_helper_weights = false
+
+# He comes along with the horse and cart (a mod of its own) while Lucia is played.
+cart_companion = true

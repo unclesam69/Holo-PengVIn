@@ -1,31 +1,50 @@
 #!/usr/bin/env bash
-# Builds Holo Player Skin for PengVIn and installs it into PengVIn's mods folder.
+# Builds the mods for PengVIn and installs them into PengVIn's mods folder.
 #
-#   ./install.sh [optional folder containing legacy Holo.glb and Holo.tex]
-# The tested HoloFlow model is included. Preserve existing settings and back up
-# any locally modified model files before installing replacements.
+#   ./install.sh [MOD...] [folder containing legacy Holo.glb and Holo.tex]
+#
+# MOD: holo-player-skin, lawrence, horse-cart, merchants-road; none or "all" means all four.
+# Existing settings are kept, and model files that were changed are backed up before they are replaced.
+# Which mods are on is PengVIn's business: this doesn't change it.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 mods="${PENGVIN_MODS:-${XDG_DATA_HOME:-$HOME/.local/share}/PengVIn/mods}"
-pkg="$mods/holo-player-skin"
-data="$mods/.pengvin/data/holo-player-skin"
+all=(horse-cart holo-player-skin lawrence merchants-road)
 
-# Built from model/ so its .cargo/config.toml (the Linux target) applies.
-(cd "$here/model" && cargo build --release --target x86_64-unknown-linux-gnu)
-so="$here/model/target/x86_64-unknown-linux-gnu/release/libholo_player_skin.so"
-
-mkdir -p "$pkg" "$data/mods/models"
-install -m 0755 "$so" "$pkg/libholo_player_skin.so"
-install -m 0644 "$here/model/mod.toml" "$pkg/mod.toml"
-
-# Settings: installed once, then left alone so in-game changes stick.
-if [ ! -f "$data/mods/viper_model_replacement.toml" ]; then
-  install -m 0644 "$here/model/defaults/viper_model_replacement.toml" "$data/mods/viper_model_replacement.toml"
+wanted=()
+legacy=""
+for a in "$@"; do
+  if [ "$a" = all ]; then
+    wanted=("${all[@]}")
+  elif [[ " ${all[*]} " == *" $a "* ]]; then
+    wanted+=("$a")
+  elif [ -d "$a" ] && [ -z "$legacy" ]; then
+    legacy="$a"
+  else
+    echo "Neither a mod (${all[*]}) nor a folder: $a" >&2
+    exit 1
+  fi
+done
+[ ${#wanted[@]} -gt 0 ] || wanted=("${all[@]}")
+has() { [[ " ${wanted[*]} " == *" $1 "* ]]; }
+if has merchants-road && ! has horse-cart && [ ! -f "$mods/horse-cart/mod.toml" ]; then
+  echo "merchants-road needs horse-cart, so that is installed too."
+  wanted+=(horse-cart)
+fi
+if [ -n "$legacy" ] && ! has holo-player-skin; then
+  echo "The folder $legacy is for Holo's model, but holo-player-skin isn't among the mods to install." >&2
+  exit 1
 fi
 
+target=x86_64-unknown-linux-gnu
+packages=()
+for m in "${wanted[@]}"; do packages+=(-p "$m"); done
+(cd "$here" && cargo build --release --locked --target "$target" "${packages[@]}")
+out="${CARGO_TARGET_DIR:-$here/target}/$target/release"
+
 install_model() {
-  local src="$1" dst="$data/mods/models/${1##*/}"
+  local src="$1" dst="$mods/.pengvin/data/holo-player-skin/mods/models/${1##*/}"
   if [[ -f "$dst" ]]; then
     cmp -s "$src" "$dst" && return 0
     cp --backup=numbered -- "$dst" "$dst.bak"
@@ -33,15 +52,32 @@ install_model() {
   install -m 0644 "$src" "$dst"
 }
 
-for ext in glb tex hair morph; do
-  install_model "$here/model/defaults/models/HoloFlow.$ext"
+for m in "${wanted[@]}"; do
+  src="$here/mods/$m"
+  pkg="$mods/$m"
+  data="$mods/.pengvin/data/$m"
+  lib="lib${m//-/_}.so"
+  mkdir -p "$pkg" "$data/mods/models"
+  install -m 0755 "$out/$lib" "$pkg/$lib"
+  install -m 0644 "$src/mod.toml" "$src/README.md" "$src/LICENSE" "$pkg/"
+  # Settings: installed once, then left alone so in-game changes stick. The mod's first start copies its
+  # own, and takes over what Holo Player Skin had when it was all of this.
+  mkdir -p "$pkg/defaults"
+  install -m 0644 "$src"/defaults/*.toml "$pkg/defaults/"
+  if [ "$m" = holo-player-skin ]; then
+    if [ ! -f "$data/mods/viper_model_replacement.toml" ]; then
+      install -m 0644 "$src/defaults/viper_model_replacement.toml" "$data/mods/viper_model_replacement.toml"
+    fi
+    for ext in glb tex hair morph; do
+      install_model "$src/defaults/models/HoloFlow.$ext"
+    done
+    if [ -n "$legacy" ]; then
+      for f in Holo.glb Holo.tex; do
+        install_model "$legacy/$f"
+      done
+    fi
+  fi
+  echo "Installed $m to $pkg (its files: $data/mods)"
 done
-if [ $# -ge 1 ]; then
-  for f in Holo.glb Holo.tex; do
-    install_model "$1/$f"
-  done
-fi
 
-echo "Installed to $pkg"
-echo "Model data in $data/mods/models"
-echo "Switch it on in the PengVIn launcher: Mods tab, Holo Player Skin."
+echo "Switch them on in the PengVIn launcher, Mods tab."

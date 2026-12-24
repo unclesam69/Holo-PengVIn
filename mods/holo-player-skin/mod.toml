@@ -1,0 +1,6 @@
+name = "Holo Player Skin"
+version = "1.0.0-beta.2"
+author = "unclesam69"
+description = "Play as Holo in place of Lucia in story mode (port of Holo Player Skin 1.0.0 beta)."
+library = "libholo_player_skin.so"
+enabled = false

@@ -1,3 +1,11 @@
+# The old all-in-one mod
+
+This is what the four mods in `../mods` were made from. It isn't shipped any more and only stays for its
+developer tools (other characters, vehicles, photo mode, tests). To try something with it, put its library
+in place of Holo's and switch the other three off: it does what they do.
+
+What follows describes it as it was.
+
 # Holo Player Skin
 
 Play as Holo (Spice and Wolf) in place of Lucia in GTA VI story mode. Holo is built into Lucia's
