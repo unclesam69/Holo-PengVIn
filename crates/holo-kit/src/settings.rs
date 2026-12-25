@@ -397,6 +397,25 @@ pub fn apply_native(s: &Settings) {
         crate::style::ON.store(get_bool("own_style").unwrap_or(true), Relaxed);
         let body = get("tail_body").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.3);
         crate::look::TAIL_BODY.store(body.clamp(0.5, 2.5).to_bits(), Relaxed);
+        crate::senses::ON.store(get_bool("reactions").unwrap_or(true), Relaxed);
+        crate::senses::SIPS.store(get_bool("sips").unwrap_or(true), Relaxed);
+        for (flag, key) in [(&crate::temper::TIPSY, "tipsy"), (&crate::temper::BORED, "bored"), (&crate::temper::SITS, "sits"), (&crate::temper::FOOD, "food"), (&crate::temper::GROOMS, "grooms"), (&crate::temper::SLEEPY, "sleepy")] {
+            flag.store(get_bool(key).unwrap_or(true), Relaxed);
+        }
+        // (`sounds = 0.6`: how loud her own small sounds are; `false` or 0 for none.)
+        let loud = get("sounds").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(if get_bool("sounds") == Some(false) { 0.0 } else { 0.6 });
+        crate::sounds::VOLUME.store((loud.clamp(0.0, 1.0) * 1000.0) as u32, Relaxed);
+        crate::sounds::STEPS.store(get_bool("steps").unwrap_or(true), Relaxed);
+        // (A test: `debug_temper = "0.8/10/2"`, how tipsy she is, how many times faster she gets bored and the hour; `-` as it comes.)
+        let temper = get("debug_temper").map(|v| v.trim().trim_matches('"').to_string()).unwrap_or_default();
+        for (i, f) in crate::temper::FORCED.iter().enumerate() {
+            f.store(temper.split('/').nth(i).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(u32::MAX, |v| v.clamp(0.0, 100.0).to_bits()), Relaxed);
+        }
+        // (A test: `debug_feel = "1/0.5/-/90"`, ears flat, fur on end, wet, a noise 90 degrees to her left; `-` as it comes.)
+        let feel = get("debug_feel").map(|v| v.trim().trim_matches('"').to_string()).unwrap_or_default();
+        for (i, f) in crate::senses::FORCED.iter().enumerate() {
+            f.store(feel.split('/').nth(i).and_then(|v| v.trim().parse::<f32>().ok()).map_or(u32::MAX, |v| if i < 3 { v.clamp(0.0, 1.0) } else { v }.to_bits()), Relaxed);
+        }
         crate::style::ON_TAIL.store(get_bool("own_tail").unwrap_or(true), Relaxed);
         let sway = get("tail_sway").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(5.0);
         viper::skin_slots::TAIL_SWAY.store((sway.clamp(0.0, 20.0) * 1000.0) as u32, Relaxed);

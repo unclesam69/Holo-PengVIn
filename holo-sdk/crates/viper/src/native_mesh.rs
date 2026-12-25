@@ -5422,8 +5422,10 @@ impl NativePedMeshSwap {
                 }
                 // One sheet to the side: our textures repeat, so they look the same there, but the game lays
                 // details of the original's bare skin (and blood, dirt) over the sheet from 0 to 1 only.
-                // They showed as a dark, reddish spot in her hair.
-                let p_uv: Vec<[f32; 2]> = order.iter().map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0])).map(|u| [u[0] - 1.0, u[1]]).collect();
+                // They showed as a dark, reddish spot in her hair. And one sheet up: beside it those layers go on
+                // with their edge, which was drawn out into dark bands across her tail; past the corner that is
+                // a single point.
+                let p_uv: Vec<[f32; 2]> = order.iter().map(|i| uvs.get(sub(i)).copied().unwrap_or([0.0, 0.0])).map(|u| [u[0] - 1.0, u[1] - 1.0]).collect();
                 let p_col: Vec<[u8; 4]> =
                     order.iter().map(|i| asset.colors.get(sub(i)).copied().unwrap_or([255, 255, 255, 255])).collect();
                 // Diagnostic (`native_force_index`, any value): every vertex rigid on the host's
@@ -6697,6 +6699,28 @@ impl NativePedMeshSwap {
     /// Whether its colours are on it yet.
     pub fn is_textured(&self) -> bool {
         self.tex_bound
+    }
+
+    /// Whether the character `ped` wears our parts just now, whatever else has changed; the skinning is told.
+    pub fn is_worn(&self, ped: &Ped<'_>) -> bool {
+        let rds = render_data_ptrs(ped_draw_handler(ped));
+        let worn = !rds.is_empty() && rds.iter().all(|&r| {
+            let (Some(cc), Some(ep)) = (rd_chk::<u32>(r + nm::RD_COMP_COUNT), rd_chk::<usize>(r + nm::RD_COMP_ENTRIES)) else { return false };
+            let cc = (cc as usize).min(MAX_PED_COMPONENTS);
+            plausible(ep) && self.parts.iter().all(|part| {
+                let ours = part.private_entry.map_or(part.drawable, |(_, dst)| dst);
+                (0..cc).any(|i| rd_chk::<usize>(ep + i * nm::COMP_ENTRY_STRIDE + nm::COMP_DRW_HD) == Some(ours))
+            })
+        });
+        if self.skin_skel != 0 {
+            crate::skin_slots::set_worn(self.skin_skel, worn);
+        }
+        worn
+    }
+
+    /// Whether [`rebind_outfit`](Self::rebind_outfit) can still find it a place on `ped`: the same body, with the parts it was built from.
+    pub fn can_return(&self, ped: &Ped<'_>) -> bool {
+        ped.entity().live().is_ok_and(|e| e == self.entity) && self.parts.len() == 2 && self.is_live()
     }
 
     pub fn render_data_moved(&self) -> bool {

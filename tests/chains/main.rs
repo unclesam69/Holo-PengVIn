@@ -137,6 +137,44 @@ fn capsules(s: &Snap, a: &[Rigid]) -> Vec<Capsule> {
     for (t, c, f) in [(L_THIGH, L_CALF, L_FOOT), (R_THIGH, R_CALF, R_FOOT)] { v.extend([(j(t), j(c), 0.075), (j(c), j(f), 0.055)]); }
     v.into_iter().map(|(a, b, r)| Capsule { a, b, r }).collect()
 }
+/// Every recorded bone in the rest pose.
+const REST: [(V3, Quat); 21] = [
+    ([0.0, 0.0, -0.0317], [-0.707, 0.0, 0.707, 0.0]),
+    ([-0.0, 0.0, -0.0201], [0.705, -0.053, 0.705, -0.053]),
+    ([-0.0, -0.0083, 0.0352], [0.707, 0.017, 0.707, 0.017]),
+    ([-0.0, -0.0054, 0.094], [0.703, 0.073, 0.703, 0.073]),
+    ([-0.0, 0.0075, 0.1553], [0.699, 0.11, 0.699, 0.11]),
+    ([0.0, 0.0276, 0.4191], [0.69, -0.153, 0.69, -0.153]),
+    ([0.0, -0.0156, 0.5551], [0.707, 0.0, 0.707, 0.0]),
+    ([0.0274, -0.0114, 0.3824], [0.995, 0.1, -0.026, -0.017]),
+    ([0.1572, 0.0151, 0.376], [0.935, -0.048, -0.351, 0.018]),
+    ([0.3608, -0.013, 0.198], [0.885, -0.273, -0.361, 0.112]),
+    ([0.5161, -0.1613, 0.0457], [0.885, -0.273, -0.361, 0.112]),
+    ([-0.0274, -0.0114, 0.3824], [-0.026, -0.017, 0.995, 0.1]),
+    ([-0.1572, 0.0151, 0.376], [-0.351, 0.018, 0.935, -0.048]),
+    ([-0.3608, -0.013, 0.198], [-0.361, 0.112, 0.885, -0.273]),
+    ([-0.5161, -0.1613, 0.0457], [-0.361, 0.112, 0.885, -0.273]),
+    ([0.0916, -0.004, -0.0932], [-0.732, -0.027, 0.681, -0.005]),
+    ([0.1212, 0.0094, -0.5097], [-0.729, -0.063, 0.68, 0.029]),
+    ([0.1485, 0.0638, -0.9199], [-0.595, 0.378, 0.583, -0.404]),
+    ([-0.0916, -0.004, -0.0932], [-0.681, 0.005, 0.732, 0.027]),
+    ([-0.1212, 0.0094, -0.5097], [-0.68, -0.029, 0.729, 0.063]),
+    ([-0.1485, 0.0638, -0.9199], [-0.583, 0.404, 0.595, -0.378]),
+];
+/// The body as the mod has it (`body_capsules` in skin_slots.rs): bone, offset, bone, offset, radius.
+fn body(s: &Snap) -> Vec<Capsule> {
+    const TRUNK: [(usize, V3, usize, V3, f32); 8] = [(PELVIS, [0.056, -0.010, -0.028], PELVIS, [-0.056, -0.010, -0.028], 0.103), (2, [0.048, -0.026, 0.045], 2, [-0.048, -0.026, 0.045], 0.090),
+        (SPINE3, [0.056, -0.023, 0.050], SPINE3, [-0.056, -0.023, 0.050], 0.097), (SPINE3, [0.085, 0.003, 0.165], SPINE3, [-0.085, 0.003, 0.165], 0.085), (SPINE3, [0.105, 0.016, 0.232], SPINE3, [-0.105, 0.016, 0.232], 0.062),
+        (NECK, [0.0, -0.006, 0.010], HEAD, [0.0, 0.030, -0.045], 0.046), (HEAD, [0.0, -0.020, 0.110], HEAD, [0.0, 0.020, 0.135], 0.100), (HEAD, [0.0, -0.060, 0.060], HEAD, [0.0, -0.010, 0.090], 0.082)];
+    let at = |b: usize, o: V3, x: f32| { let q = qn(qm(s.b[b].1, conj(qn(REST[b].1)))); add(s.b[b].0, rot(q, [o[0] * x, o[1], o[2]])) };
+    let mut v: Vec<Capsule> = TRUNK.iter().map(|r| Capsule { a: at(r.0, r.1, 1.0), b: at(r.2, r.3, 1.0), r: r.4 }).collect();
+    for (t, c, f, u, l, h, x) in [(L_THIGH, L_CALF, L_FOOT, L_UP, L_FORE, L_HAND, 1.0), (R_THIGH, R_CALF, R_FOOT, R_UP, R_FORE, R_HAND, -1.0)] {
+        for (a, oa, b, ob, r) in [(t, [-0.014, -0.026, -0.030], c, [-0.004, -0.004, 0.0], 0.068), (c, [-0.004, -0.004, 0.0], f, [-0.008, -0.010, 0.0], 0.044), (c, [0.002, 0.002, -0.060], c, [0.008, 0.020, -0.170], 0.062),
+            (u, [0.002, 0.012, 0.0], l, [-0.006, 0.002, -0.007], 0.042), (l, [-0.004, 0.002, -0.007], h, [-0.001, 0.003, -0.004], 0.036)] { v.push(Capsule { a: at(a, oa, x), b: at(b, ob, x), r }); }
+    }
+    v
+}
+fn rec_from(r: &[Snap]) -> [f64; 3] { std::array::from_fn(|k| r[0].p[k] as f64) }
 fn thighs(s: &Snap) -> [(V3, V3); 2] { [(s.b[L_THIGH].0, s.b[L_CALF].0), (s.b[R_THIGH].0, s.b[R_CALF].0)] }
 
 // ------------------------------------------------------------------------------------- the rig
@@ -283,7 +321,7 @@ impl Drive {
             let mut dy = y - yaw_of(l); if dy > std::f64::consts::PI { dy -= std::f64::consts::TAU } if dy < -std::f64::consts::PI { dy += std::f64::consts::TAU }
             yaw = dy as f32;
         }
-        s.step(&Frame { dt, moved, yaw, anchors: &a, capsules: seen, thighs: Some(thighs(now)), calm, ride: self.ride, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None });
+        s.step(&Frame { dt, moved, yaw, anchors: &a, capsules: seen, thighs: Some(thighs(now)), calm, ride: self.ride, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None, feel: Feel::default() });
         self.last = Some(now.clone());
         (a, caps)
     }
@@ -323,10 +361,76 @@ fn main() {
             }
             println!("{} stretch {:.4} %", arg[3], stretch * 100.0);
         }
+        // rest REC FROM TO: a recorded sitting on the ground; where the tail's middle and tip are from its root, in her own axes.
+        "rest" => {
+            let (from, to): (f64, f64) = (arg[3].parse().unwrap(), arg[4].parse().unwrap());
+            let mut s = new(); if let Ok(p) = std::env::var("TAILS") { s.tails(Tails::read(&std::fs::read(p).unwrap())); }
+            let rate = std::env::var("RATE").unwrap_or("60".into()); let (mut last, mut shown, mut old, mut most) = (None::<(f64, Snap)>, 0.0, None::<Vec<V3>>, 0f32);
+            let i = defs.iter().position(|d| d.1.kind == Kind::Tail).unwrap();
+            for t in times(&rec, &rate) {
+                let now = at(&rec, t); if now.wall < from - 3.0 || now.wall > to { continue; }
+                let a = anchors(&now); let caps = body(&now); let (mut moved, mut dt, mut yaw) = ([0.0; 3], 0.0, 0.0);
+                if let Some((t0, l)) = &last { let d: V3 = std::array::from_fn(|k| (now.p[k] - l.p[k]) as f32); moved = now.axes.map(|x| dot(d, x)); dt = if rate == "rec" { now.wall - l.wall } else { t - t0 } as f32; yaw = (yaw_of(&now) - yaw_of(l)).sin().atan2((yaw_of(&now) - yaw_of(l)).cos()) as f32; }
+                last = Some((t, now.clone()));
+                s.step(&Frame { dt, moved, yaw, anchors: &a, capsules: &caps, thighs: Some(thighs(&now)), calm: 0.0, ride: 0.0, mood: Mood::Usual, down: now.axes.map(|x| -x[2]), seat: None, feel: Feel { grounded: true, ..Feel::default() } });
+                let x = drawn(&s, i, &defs[i].1, &a); let n = x.len();
+                // (In the world: the game sets her object's middle anew now and then, her body stays.)
+                let w: Vec<V3> = x.iter().map(|p| std::array::from_fn(|k| (now.p[k] - rec_from(&rec)[k]) as f32 + now.axes[0][k] * p[0] + now.axes[1][k] * p[1] + now.axes[2][k] * p[2])).collect();
+                if let Some(o) = &old { most = w.iter().zip(o).map(|(p, q)| len(sub(*p, *q)) * 1e3).fold(most, f32::max); }
+                old = Some(w);
+                if now.wall >= from && now.wall - shown > std::env::var("STEP").map_or(0.25, |v| v.parse().unwrap()) {
+                    shown = now.wall; let low = caps.iter().filter(|c| c.r > 0.0).map(|c| c.a[2].min(c.b[2]) - c.r).fold(f32::MAX, f32::min);
+                    let (h, g) = (thighs(&now), |p: V3| sub(p, x[0]).map(|v| (v * 100.0).round() as i32));
+                    println!("{:.2} root {:.2} over the lowest; middle {:?} tip {:?} moved at most {most:.0} mm a frame; heights {:?} hips {:?} knees {:?}", now.wall, x[0][2] - low, g(x[n / 2]), g(x[n - 1]), x.iter().map(|p| ((p[2] - low) * 100.0).round() as i32).collect::<Vec<_>>(), [h[0].0, h[1].0].map(|p| g(p)), [h[0].1, h[1].1].map(|p| g(p))); most = 0.0;
+                }
+            }
+        }
+        // car REC [FROM TO]: a recorded drive. How far skirt and tail come down (against the soles of her feet), how far out to the sides
+        // (from the middle of her hips), and what moved most in one frame, relative to the car. RIG, TAILS, RATE, STEP as for `rest`.
+        "car" => {
+            let (from, to): (f64, f64) = (arg.get(3).map_or(0.0, |v| v.parse().unwrap()), arg.get(4).map_or(1e9, |v| v.parse().unwrap()));
+            let mut s = new(); if let Ok(p) = std::env::var("TAILS") { s.tails(Tails::read(&std::fs::read(p).unwrap())); }
+            let rate = std::env::var("RATE").unwrap_or("60".into()); let step: f64 = std::env::var("STEP").map_or(0.5, |v| v.parse().unwrap());
+            let (mut last, mut shown, mut old, mut most) = (None::<(f64, Snap)>, -9.0, None::<Vec<Vec<V3>>>, [0f32; 2]);
+            let (mut low, mut wide, mut since) = ([9f32; 2], [[9f32, -9f32]; 2], None::<f64>);
+            let mut out = std::env::var("OUT").ok().map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap()));
+            for t in times(&rec, &rate) {
+                let now = at(&rec, t); if now.wall < from - 3.0 || now.wall > to { continue; }
+                let a = anchors(&now); let caps = body(&now); let (mut moved, mut dt, mut yaw) = ([0.0; 3], 0.0, 0.0);
+                if let Some((t0, l)) = &last { let d: V3 = std::array::from_fn(|k| (now.p[k] - l.p[k]) as f32); moved = now.axes.map(|x| dot(d, x)); dt = if rate == "rec" { now.wall - l.wall } else { t - t0 } as f32; yaw = (yaw_of(&now) - yaw_of(l)).sin().atan2((yaw_of(&now) - yaw_of(l)).cos()) as f32; }
+                last = Some((t, now.clone()));
+                let on = len(now.seat[1]) > 0.5;
+                // The vehicle's right axis and how far right of its middle she is, in her own axes.
+                let right = now.axes.map(|x| dot(now.seat[1], x)); let off = -dot(now.seat[0], now.seat[1]);
+                let aboard = on.then(|| mul([right[0], right[1], 0.0], -off));
+                let down = if on { [0.0, 0.0, -1.0] } else { now.axes.map(|x| -x[2]) };
+                s.step(&Frame { dt, moved, yaw, anchors: &a, capsules: &caps, thighs: Some(thighs(&now)), calm: on as u32 as f32, ride: 0.0, mood: Mood::Usual, down, seat: None, feel: Feel { grounded: !on, aboard, ..Feel::default() } });
+                let x: Vec<Vec<V3>> = defs.iter().enumerate().map(|(i, d)| drawn(&s, i, &d.1, &a)).collect();
+                if on != since.is_some() { since = on.then_some(now.wall); println!("{:.2} {}", now.wall, if on { "gets in" } else { "gets out" }); }
+                let sole = now.b[L_FOOT].0[2].min(now.b[R_FOOT].0[2]) - 0.085; let hip = mul(add(now.b[L_THIGH].0, now.b[R_THIGH].0), 0.5);
+                for (d, p) in defs.iter().zip(&x) { let k = match d.1.kind { Kind::Cloth => 0, Kind::Tail => 1, _ => continue }; for (j, q) in p.iter().enumerate() { if q[2] - sole < low[k] && std::env::var("WHO").is_ok() && now.wall - since.unwrap_or(now.wall) > 1.5 { println!("   lowest so far: {} point {j} at {:?} from the hips, {:+.2} over the soles", d.0, sub(*q, hip).map(|v| (v * 100.0).round() as i32), q[2] - sole); } low[k] = low[k].min(q[2] - sole); wide[k] = [wide[k][0].min(q[0] - hip[0]), wide[k][1].max(q[0] - hip[0])]; } }
+                if let Some(o) = &old { for ((d, p), q) in defs.iter().zip(&x).zip(o) { let k = match d.1.kind { Kind::Cloth => 0, Kind::Tail => 1, _ => continue }; for (p, q) in p.iter().zip(q) { most[k] = most[k].max(len(sub(*p, *q)) * 1e3); } } }
+                if let Some(o) = &mut out { use std::io::Write as _; if on { let line = |v: V3| format!("{:.3} {:.3} {:.3}", v[0], v[1], v[2]); writeln!(o, "t {:.3}", now.wall).unwrap(); for c in &caps { writeln!(o, "c {} {} {}", line(c.a), line(c.b), c.r).unwrap(); } for (d, p) in defs.iter().zip(&x) { writeln!(o, "k {} {:?} {}", d.0, d.1.kind, p.iter().map(|q| line(*q)).collect::<Vec<_>>().join(" ")).unwrap(); } } }
+                // UP=1: while she gets up, how far the skirt is from hanging round her (the hem's middle from below her hips) and how level her thighs are.
+                if std::env::var("UP").is_ok() {
+                    let th = thighs(&now); let h = th.iter().map(|l| { let d = sub(l.1, l.0); 0.5 * -d[2] / len(d) }).sum::<f32>();
+                    let ends: Vec<V3> = defs.iter().zip(&x).filter(|d| d.0.1.kind == Kind::Cloth).map(|d| *d.1.last().unwrap()).collect();
+                    if !ends.is_empty() { let m = mul(ends.iter().fold([0.0; 3], |a, b| add(a, *b)), 1.0 / ends.len() as f32); let q = now.b[PELVIS].1; let _ = q;
+                        let back = ends.iter().map(|e| e[1] - hip[1]).fold(9.0, f32::min);
+                        println!("up {:.3} thighs {h:.2} hem's middle ahead {:+.2} down {:+.2}, the part furthest back at {back:+.2}{}", now.wall, m[1] - hip[1], hip[2] - m[2], if on { " in it" } else { "" }); }
+                }
+                old = Some(x);
+                if now.wall >= from && now.wall - shown >= step {
+                    shown = now.wall;
+                    if on { println!("{:6.2} {:4.1} s in | skirt: lowest {:+.2} sides {:+.2} {:+.2} moves {:3.0} | tail: lowest {:+.2} sides {:+.2} {:+.2} moves {:3.0}", now.wall, now.wall - since.unwrap_or(now.wall), low[0], wide[0][0], wide[0][1], most[0], low[1], wide[1][0], wide[1][1], most[1]); }
+                    most = [0.0; 2]; low = [9.0; 2]; wide = [[9.0, -9.0]; 2];
+                }
+            }
+        }
         "bench" => {
             let ts = times(&rec, "60"); let fr: Vec<(Vec<Rigid>, Vec<Capsule>, [(V3, V3); 2])> = ts.iter().map(|t| { let s = at(&rec, *t); let a = anchors(&s); let c = capsules(&s, &a); (a, c, thighs(&s)) }).collect();
             let mut s = new(); let t0 = std::time::Instant::now(); let mut sum = 0.0;
-            for _ in 0..5 { for (a, c, th) in &fr { s.step(&Frame { dt: 1.0 / 60.0, moved: [0.0, 0.05, 0.0], yaw: 0.0, anchors: a, capsules: c, thighs: Some(*th), calm: 0.0, ride: 0.0, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None }); sum += s.delta(0, 3).t[0]; } }
+            for _ in 0..5 { for (a, c, th) in &fr { s.step(&Frame { dt: 1.0 / 60.0, moved: [0.0, 0.05, 0.0], yaw: 0.0, anchors: a, capsules: c, thighs: Some(*th), calm: 0.0, ride: 0.0, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None, feel: Feel::default() }); sum += s.delta(0, 3).t[0]; } }
             println!("{:.1} us per frame at 60 fps, {} chains, {} points, {} capsules ({sum:.1})", t0.elapsed().as_secs_f64() * 1e6 / (5 * fr.len()) as f64, defs.len(), defs.iter().map(|d| d.1.points.len()).sum::<usize>(), fr[0].1.len());
         }
         "mesh" => {
@@ -335,7 +439,7 @@ fn main() {
             let opt = |k: &str| arg[8..].iter().find_map(|a| a.strip_prefix(k).and_then(|a| a.strip_prefix('=')).map(String::from));
             let num = |k: &str, d: f32| opt(k).map_or(d, |v| v.parse().unwrap());
             let (ride, fake) = (num("ride", 0.0), opt("speed").map(|v| v.parse::<f32>().unwrap()));
-            let mood = [Mood::Usual, Mood::Happy, Mood::Restless, Mood::Low, Mood::High][num("mood", 0.0) as usize];
+            let mood = [Mood::Usual, Mood::Happy, Mood::Restless, Mood::Low, Mood::High, Mood::Limp][num("mood", 0.0) as usize];
             // What was scanned (tops and undersides), 25 to a row, 5 cm apart (crates/holo-kit/src/shape.rs).
             let field = opt("seat").map(|p| { let v: Vec<[[f32; 2]; 5]> = std::fs::read_to_string(p).unwrap().lines().map(|l| { let z: Vec<f32> = l.split_whitespace().map(|x| x.parse().unwrap()).collect(); std::array::from_fn(|k| if z.len() < 5 && k > 3 { [f32::NAN; 2] } else if z.len() > 4 { if z[2 * k] < -8.0 { [f32::NAN; 2] } else { [z[2 * k + 1], z[2 * k]] } } else if z[k] < -8.0 { [f32::NAN; 2] } else { [if k == 3 || z[k + 1] < -8.0 { -1.0 } else { z[k] - 0.12 }, z[k]] }) }).collect(); Field::new(&v, 25, 0.05, [-0.6, -1.4]).unwrap() });
             let mut s = new(); s.tails(std::fs::read(&arg[4]).ok().and_then(|d| Tails::read(&d)));
@@ -357,7 +461,7 @@ fn main() {
                 let to_seat = Rigid { q, t: mul(rot(q, sp), -1.0) };
                 let on = len(sx[0]) > 0.5; let r = if on { ride } else { 0.0 };
                 let down = now.axes.map(|x| -x[2]);
-                s.step(&Frame { dt, moved, yaw, anchors: &a, capsules: &caps, thighs: Some(thighs(&now)), calm: r, ride: r, mood, down, seat: field.as_ref().filter(|_| on).map(|f| (f, to_seat)) });
+                s.step(&Frame { dt, moved, yaw, anchors: &a, capsules: &caps, thighs: Some(thighs(&now)), calm: r, ride: r, mood, down, seat: field.as_ref().filter(|_| on).map(|f| (f, to_seat)), feel: Feel::default() });
                 let x: Vec<Vec<V3>> = defs.iter().enumerate().map(|(i, d)| drawn(&s, i, &d.1, &a)).collect();
                 if now.wall > from { for ((p, q), d) in x.iter().zip(&prev).zip(&defs) { for (p, q) in p.iter().zip(q) { let k = d.1.kind as usize; let m = len(sub(*p, *q)) * 1e3; most[k] = most[k].max(m); if m > 90.0 && k == Kind::Cloth as usize && std::env::var("JUMPS").is_ok() { println!("{:.2} s {} {m:.0}", now.wall, d.0); } } } }
                 prev = x.clone();
@@ -424,7 +528,7 @@ fn edge(rec: &[Snap], defs: &[(String, ChainDef)]) {
             if let Some(l) = &last { let y = yaw_of(&now); let d: [f64; 3] = std::array::from_fn(|k| now.p[k] - l.p[k]);
                 moved = [(d[0] * y.cos() + d[1] * y.sin()) as f32, (-d[0] * y.sin() + d[1] * y.cos()) as f32, d[2] as f32]; yaw = (y - yaw_of(l)) as f32; }
             last = Some(now.clone());
-            let mut f = Frame { dt: 1.0 / 60.0, moved, yaw, anchors: &a, capsules: &caps, thighs: Some(thighs(&now)), calm: 0.0, ride: 0.0, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None };
+            let mut f = Frame { dt: 1.0 / 60.0, moved, yaw, anchors: &a, capsules: &caps, thighs: Some(thighs(&now)), calm: 0.0, ride: 0.0, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None, feel: Feel::default() };
             let mut reset = false; change(i, &mut f, &mut reset);
             if reset { s.reset(); }
             s.step(&f);

@@ -15,6 +15,7 @@ pub mod companion;
 #[allow(dead_code)]
 pub mod drawable_guard;
 pub mod files;
+pub mod food;
 pub mod glue;
 pub mod hair;
 pub mod look;
@@ -22,10 +23,13 @@ pub mod menu;
 pub mod model_file;
 pub mod natives;
 pub mod pose;
+pub mod senses;
 pub mod settings;
 pub mod skin_hook;
 pub mod shape;
+pub mod sounds;
 pub mod style;
+pub mod temper;
 pub mod tex_decode;
 pub mod voice;
 

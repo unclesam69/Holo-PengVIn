@@ -42,7 +42,7 @@ fn main() {
             let leg = |i: usize| { let (z, y) = up(i); let k = j[2 * i]; let f = j[2 * i + 1]; ([if i == 0 { 0.09 } else { -0.09 }, 0.0, 0.89], [k[0], k[1] - y * 0.3, k[2] + z * 0.9], [f[0], f[1] + y, f[2] + z]) };
             let l = [leg(0), leg(1)];
             let caps: Vec<Capsule> = l.iter().flat_map(|&(h, k, f)| [Capsule { a: h, b: k, r: 0.075 }, Capsule { a: k, b: f, r: 0.05 }]).collect();
-            s.step(&Frame { dt: 1.0 / 60.0, moved: [0.0, if ride > 0.0 { speed / 60.0 } else { 0.0 }, 0.0], yaw: 0.0, anchors: &[anchor], capsules: &caps, thighs: Some([(l[1].0, l[1].1), (l[0].0, l[0].1)]), calm: ride, ride, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None });
+            s.step(&Frame { dt: 1.0 / 60.0, moved: [0.0, if ride > 0.0 { speed / 60.0 } else { 0.0 }, 0.0], yaw: 0.0, anchors: &[anchor], capsules: &caps, thighs: Some([(l[1].0, l[1].1), (l[0].0, l[0].1)]), calm: ride, ride, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: None, feel: Feel::default() });
             if [240, 252, 264, 276, 419].contains(&n) {
                 println!("pose {name}|{t:.2}");
                 for (h, k, f) in l { println!("leg {h:?} {k:?} {f:?}"); }

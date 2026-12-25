@@ -17,8 +17,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use viper_rt::sys::Mutex;
 
-use crate::chains::{Capsule, ChainDef, Field, Frame, Kind, Mood, Rigid, Solver, Tails};
+use crate::chains::{Capsule, ChainDef, Feel, Field, Frame, Kind, Mood, Rigid, Solver, Tails};
 use crate::loco::{self, Loco, Pose};
+use crate::sitting::{self, Sitting};
 use crate::facial::{quat_mul, quat_normalize, quat_rotate_vec3, SkeletonBufferView};
 
 type V3 = [f32; 3];
@@ -40,6 +41,23 @@ pub static VEHICLE: AtomicUsize = AtomicUsize::new(0);
 /// Its shape, once known (`holo_kit::shape`).
 pub static SHAPE: Mutex<Option<Arc<Field>>> = Mutex::new(None);
 pub static MOOD: AtomicU32 = AtomicU32::new(0);
+/// What she hears and feels (`chains::Feel`): places in the world instead of directions, the ears' left one first.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Senses {
+    pub heard: [Option<[f64; 3]>; 2],
+    pub flat: f32,
+    pub puff: f32,
+    pub wet: f32,
+}
+pub static SENSES: Mutex<Senses> = Mutex::new(Senses { heard: [None; 2], flat: 0.0, puff: 0.0, wet: 0.0 });
+/// Her gestures (name, and the expression that goes with it), known once she is dressed. `WISH`: one more than the
+/// place of the one asked for; `MAKES`: of the one she is making, and `ASKED` on top if it was asked for.
+pub static GESTURES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+pub static WISH: AtomicU32 = AtomicU32::new(0);
+pub static MAKES: AtomicU32 = AtomicU32::new(0);
+pub const ASKED: u32 = 1 << 16;
+/// Thousandths: how much something in her hand is at the original's lips, set by the mod every tick.
+pub static AT_MOUTH: AtomicU32 = AtomicU32::new(0);
 pub const MOODS: [Mood; 6] = [Mood::Usual, Mood::Happy, Mood::Restless, Mood::Low, Mood::High, Mood::Limp];
 /// Recorded tail movements (`chains::Tails`), taken by the next [`set_body`]. A file's bytes.
 pub static TAIL: Mutex<Option<Vec<u8>>> = Mutex::new(None);
@@ -49,6 +67,28 @@ pub static STYLE: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 /// How much of it to show, and with the arms (thousandths), set by the mod every tick.
 pub static STYLE_WEIGHT: AtomicU32 = AtomicU32::new(0);
 pub static STYLE_ARMS: AtomicU32 = AtomicU32::new(0);
+/// No time for a gentle way out of it.
+pub static STYLE_HURRY: AtomicBool = AtomicBool::new(false);
+/// She stands, walks or sits on the ground: not in water, in the air or on a ladder.
+pub static GROUNDED: AtomicBool = AtomicBool::new(false);
+/// How her body moved this frame, for whoever wants to hear it (`MOVED`).
+pub struct Moves {
+    /// The game's seconds since the frame before.
+    pub dt: f32,
+    /// Left and right ankle, and her hips, in the world (m).
+    pub feet: [[f64; 3]; 2],
+    pub hips: [f64; 3],
+    /// The tip of her tail: how fast it goes against her body, m/s, and where it is. None without one that is drawn.
+    pub tail: Option<(f32, [f64; 3])>,
+}
+/// Called once a frame where she is drawn, with all bodies locked: only for leaving a note.
+pub static MOVED: Mutex<Option<fn(&Moves)>> = Mutex::new(None);
+/// The vehicle (an address) she is getting into, 0 for none and once she sits in it.
+pub static ENTERS: AtomicUsize = AtomicUsize::new(0);
+/// She is in a vehicle or getting into it, and it is known not to be one that is sat astride.
+pub static ABOARD: AtomicBool = AtomicBool::new(false);
+/// Thousandths: how tipsy she is.
+pub static DRUNK: AtomicU32 = AtomicU32::new(0);
 
 /// A capsule on the body: bones at its ends, offsets from them in rest-pose object space, radius.
 pub struct CapsuleDef {
@@ -188,17 +228,29 @@ pub struct Body {
     capsules: Vec<CapsuleDef>,
     thighs: Option<[(usize, usize); 2]>,
     at: Option<([f64; 3], [f32; 2])>,
+    /// The tip of her tail, in her own axes.
+    tip: Option<V3>,
     time: u64,
     /// The wall clock's step before this one: that is what the game moved her by in this frame.
     last: f32,
     style: Option<Style>,
     frames: u32,
-    missing: u32,
+    /// Our parts are on the character; and they weren't at the last call.
+    worn: bool,
+    away: bool,
+    /// How often that has been confirmed (never, for one nobody asks about), and at which count she got our parts back.
+    confirms: u32,
+    since: u32,
+    /// The lists of bones seen since then (a sum over each), and at which count first.
+    lists: Vec<(u64, u32)>,
 }
 
-/// Her own way of moving, over the game's.
+/// Her own way of moving, over the game's, and her head's way to what she eats and drinks.
 struct Style {
-    loco: Loco,
+    loco: Option<Loco>,
+    sip: Sip,
+    /// What she does while she sits on the ground.
+    sitting: Option<Sitting>,
     /// The skeleton bone of each of `loco::BONES`.
     bones: Vec<Option<usize>>,
     /// Per skeleton bone, which of `loco::BONES` it goes with.
@@ -221,12 +273,15 @@ impl Style {
         leans || ["SKEL_L_Hand", "SKEL_R_Hand"].iter().filter_map(|h| at(h)).any(|h| h[2] - hips[2] > 0.06 || h[1] - hips[1] > 0.30)
     }
 
-    fn new(data: &[u8], skel: usize, bind: &[Option<(V3, [f32; 4])>]) -> Option<Self> {
+    fn new(data: Option<&[u8]>, skel: usize, bind: &[Option<(V3, [f32; 4])>]) -> Self {
         let bones: Vec<Option<usize>> = loco::BONES.iter()
             .map(|n| crate::native_mesh::skeleton_bone_index(skel, crate::glb::bones::joaat_lower(n)).filter(|&i| i >= 0).map(|i| i as usize))
             .collect();
         let rest: Vec<Option<Pose>> = bones.iter().map(|b| bind.get((*b)?).copied().flatten().map(|(t, q)| Pose { q, t })).collect();
-        let loco = Loco::new(data, &rest)?;
+        let loco = data.and_then(|d| Loco::new(d, &rest));
+        if data.is_some() {
+            crate::log!("skin slots: her own way of moving: {}", if loco.is_some() { "on" } else { "the file does not fit" });
+        }
         let parents = crate::bone_rig::skeleton_parents(skel);
         let follows = (0..bind.len()).map(|b| {
             let mut at = Some(b);
@@ -238,8 +293,125 @@ impl Style {
             }
             None
         }).collect();
-        Some(Self { loco, shift: alloc::vec![None; bones.len()], bones, follows, busy: 0.0 })
+        *GESTURES.lock() = loco.iter().flat_map(|l| l.gestures()).map(|(n, f)| (String::from(n), String::from(f))).collect();
+        let bone = |id: u32| crate::native_mesh::skeleton_bone_index(skel, id).filter(|&i| i >= 0).map(|i| i as usize);
+        let sitting = Sitting::new(&rest);
+        let sip = Sip { lips: [crate::facial::bones::LIP_UPPER_MIDDLE, crate::facial::bones::LIP_LOWER_MIDDLE].map(bone), rest, near: 0.0, rate: 0.0 };
+        Self { loco, sip, sitting, shift: alloc::vec![None; bones.len()], bones, follows, busy: 0.0 }
     }
+}
+
+/// Eating and drinking. The game brings a bottle to the original's lips; the model's mouth is somewhere else (on
+/// Holo 3 cm lower and 2 cm further forward), so neck and head bend until it is where those lips are.
+struct Sip {
+    /// The game's own middle of the upper and lower lip.
+    lips: [Option<usize>; 2],
+    /// The rest pose of `loco::BONES`.
+    rest: Vec<Option<Pose>>,
+    /// How far she is into it, and how fast that changes.
+    near: f32,
+    rate: f32,
+}
+
+const NECK: usize = 5;
+const HEAD: usize = 6;
+/// How much higher than the original's lips her mouth comes, m.
+const UNDER: f32 = 0.011;
+/// The most neck and head turn for it, degrees.
+const NOD: f32 = 32.0;
+
+impl Sip {
+    /// Turns neck and head of `pose`. Returns how much she is at it.
+    fn step(&mut self, view: &SkeletonBufferView, pose: &mut [Option<Pose>], dt: f32) -> f32 {
+        let lips = self.lips.map(|b| view.read_object(view.bone_to_slot(b?)?).map(|o| [o.trans[0], o.trans[1], o.trans[2]]));
+        let lips = lips[0].zip(lips[1]).map(|(a, b)| mid(a, b));
+        let goal = if lips.is_some() { (AT_MOUTH.load(Relaxed) as f32 * 1e-3).min(1.0) } else { 0.0 };
+        // Without a corner, and not faster than a head turns.
+        let y = 1.0 / 0.13;
+        let e = (-y * dt).exp();
+        let j = self.near - goal;
+        let v = self.rate + j * y;
+        (self.near, self.rate) = (e * (j + v * dt) + goal, e * (self.rate - v * y * dt));
+        if !(self.near.is_finite() && self.rate.is_finite()) {
+            (self.near, self.rate) = (0.0, 0.0);
+        }
+        let w = self.near.clamp(0.0, 1.0);
+        let mouth = *crate::face_morph::MOUTH.lock();
+        if let (true, Some(lips), Some(mouth)) = (w > 1e-3, lips, mouth) {
+            let get = |p: &[Option<Pose>], i: usize| p.get(i).copied().flatten();
+            if let (Some(neck), Some(head), Some(rest)) = (get(pose, NECK), get(pose, HEAD), get(&self.rest, HEAD)) {
+                let at: V3 = core::array::from_fn(|i| mouth[i] - rest.t[i]);
+                let turned = quat_mul(head.q, conj(rest.q));
+                let hers = quat_rotate_vec3(turned, at);
+                // (Her lips go under the rim: the original's are fuller and reach further down.)
+                let up = quat_rotate_vec3(turned, [0.0, 0.0, UNDER]);
+                let lips: V3 = core::array::from_fn(|i| lips[i] + up[i]);
+                let (n, h) = reach_for(neck.t, head.t, core::array::from_fn(|i| head.t[i] + hers[i]), lips, w);
+                let d: V3 = core::array::from_fn(|i| head.t[i] - neck.t[i]);
+                let moved = quat_rotate_vec3(n, d);
+                pose[NECK] = Some(Pose { q: quat_normalize(quat_mul(n, neck.q)), t: neck.t });
+                pose[HEAD] = Some(Pose { q: quat_normalize(quat_mul(h, head.q)), t: core::array::from_fn(|i| neck.t[i] + moved[i]) });
+            }
+        }
+        w
+    }
+}
+
+fn dot3(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn mid(a: V3, b: V3) -> V3 {
+    core::array::from_fn(|i| 0.5 * (a[i] + b[i]))
+}
+
+/// How neck and head (as turns of what they are now) bring the mouth to `to`: `share` of the way there. Two
+/// joints, one after the other, a few times round; neither goes further than `NOD`.
+fn reach_for(neck: V3, head: V3, mouth: V3, to: V3, share: f32) -> ([f32; 4], [f32; 4]) {
+    let to: V3 = core::array::from_fn(|i| mouth[i] + (to[i] - mouth[i]) * share);
+    let sub = |a: V3, b: V3| -> V3 { core::array::from_fn(|i| a[i] - b[i]) };
+    let one = [0.0, 0.0, 0.0, 1.0];
+    let (up, out) = (sub(head, neck), sub(mouth, head));
+    let (mut n, mut h) = (one, one);
+    let place = |n: [f32; 4], h: [f32; 4]| -> (V3, V3) {
+        let u = quat_rotate_vec3(n, up);
+        let at: V3 = core::array::from_fn(|i| neck[i] + u[i]);
+        let o = quat_rotate_vec3(h, out);
+        (at, core::array::from_fn(|i| at[i] + o[i]))
+    };
+    for _ in 0..12 {
+        // The neck: everything above it turns along.
+        let (_, m) = place(n, h);
+        let q = held(quat_mul(arc(sub(m, neck), sub(to, neck)), n));
+        h = quat_mul(quat_mul(q, conj(n)), h);
+        n = q;
+        // The head on it.
+        let (at, m) = place(n, h);
+        h = held(quat_mul(arc(sub(m, at), sub(to, at)), h));
+    }
+    (n, h)
+}
+
+/// The shortest turn from one direction to another.
+fn arc(a: V3, b: V3) -> [f32; 4] {
+    let l = (dot3(a, a) * dot3(b, b)).sqrt();
+    if !(l > 1e-9) {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let w = l + dot3(a, b);
+    if w < 1e-3 * l { [0.0, 0.0, 0.0, 1.0] } else { quat_normalize([c[0], c[1], c[2], w]) }
+}
+
+/// No further than `NOD`.
+fn held(q: [f32; 4]) -> [f32; 4] {
+    let q = quat_normalize(if q[3] < 0.0 { q.map(|v| -v) } else { q });
+    let s = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+    let most = (0.5 * NOD.to_radians()).sin();
+    if s <= most {
+        return q;
+    }
+    let k = most / s;
+    [q[0] * k, q[1] * k, q[2] * k, (1.0 - most * most).sqrt()]
 }
 
 static BODIES: Mutex<Vec<Body>> = Mutex::new(Vec::new());
@@ -250,6 +422,11 @@ fn publish(b: &[Body]) {
     for (i, s) in SKELS.iter().enumerate() {
         s.store(b.get(i).map_or(0, |b| b.skel), Relaxed);
     }
+}
+
+/// The skeleton of a ped of ours.
+pub fn skeleton_of(ped: usize) -> Option<usize> {
+    BODIES.lock().iter().find(|b| b.ped == ped).map(|b| b.skel)
 }
 
 pub fn watched(skel: usize) -> bool {
@@ -378,11 +555,7 @@ pub fn chains(names: &[String], parents: &[Option<u16>], at: impl Fn(usize) -> V
 pub fn set_body(skel: usize, ped: usize, parts: Vec<Part>, joints: Vec<Joint>, chains: Option<Chains>, capsules: Vec<CapsuleDef>, thighs: Option<[(usize, usize); 2]>) {
     let (p, r) = (crate::bone_rig::bind_object_positions(skel), crate::bone_rig::bind_object_rotations(skel));
     let bind: Vec<Option<(V3, [f32; 4])>> = p.into_iter().zip(r).map(|(p, r)| Some((p?, r?))).collect();
-    let style = STYLE.lock().take().and_then(|d| {
-        let s = Style::new(&d, skel, &bind);
-        crate::log!("skin slots: her own way of moving: {}", if s.is_some() { "on" } else { "the file does not fit" });
-        s
-    });
+    let style = Some(Style::new(STYLE.lock().take().as_deref(), skel, &bind));
     let (solver, anchors) = match chains {
         Some(c) if !c.defs.is_empty() => {
             let mut s = Solver::new(c.defs);
@@ -401,7 +574,7 @@ pub fn set_body(skel: usize, ped: usize, parts: Vec<Part>, joints: Vec<Joint>, c
     if b.len() >= SKELS.len() {
         b.remove(0);
     }
-    b.push(Body { skel, ped, bind, parts, joints, solver, anchors, capsules, thighs, at: None, time: 0, last: 0.0, style, frames: 0, missing: 0 });
+    b.push(Body { skel, ped, bind, parts, joints, solver, anchors, capsules, thighs, at: None, tip: None, time: 0, last: 0.0, style, frames: 0, worn: true, away: false, confirms: 0, since: 0, lists: Vec::new() });
     publish(&b);
 }
 
@@ -419,6 +592,21 @@ fn seat_from(vehicle: usize, at: [f64; 3], her: [viper_rt::math::Vec3; 3]) -> Op
     let q = turn_of(m)?;
     let t = quat_rotate_vec3(q, from).map(|x| -x);
     near.then_some(Rigid { q, t })
+}
+
+/// Which way, level and how far, the middle line of a vehicle is from a place of hers, in object space.
+fn middle_from(vehicle: usize, at: [f64; 3], her: [viper_rt::math::Vec3; 3], place: V3) -> Option<V3> {
+    if vehicle == 0 || !crate::native_vehicle::is_readable(vehicle, 0x400) {
+        return None;
+    }
+    // SAFETY: as in `seat_from`.
+    let (p, axes) = unsafe { (viper_rt::engine::position_fine(vehicle), viper_rt::engine::basis(vehicle)) };
+    let hers = |v: V3| her.map(|a| a.x * v[0] + a.y * v[1] + a.z * v[2]);
+    let to = hers(core::array::from_fn(|i| (p[i] - at[i]) as f32));
+    let right = hers([axes[0].x, axes[0].y, axes[0].z]);
+    let off = (0..3).map(|i| (to[i] - place[i]) * right[i]).sum::<f32>();
+    let v = [right[0] * off, right[1] * off, 0.0];
+    v.iter().all(|x| x.abs() < 20.0).then_some(v)
 }
 
 /// The turn that takes the vectors `m` to x, y and z.
@@ -455,15 +643,43 @@ pub fn move_body(from: usize, to: usize, ped: usize) {
     if let Some(x) = b.iter_mut().find(|x| x.skel == from) {
         x.skel = to;
         x.ped = ped;
-        x.at = None;
-        if let Some(s) = &mut x.solver {
-            s.reset();
-        }
-        if let Some(s) = &mut x.style {
-            s.loco.reset();
-        }
+        x.fresh();
     }
     publish(&b);
+}
+
+/// Whether what is drawn with this skeleton is ours just now.
+pub fn set_worn(skel: usize, worn: bool) {
+    if let Some(x) = BODIES.lock().iter_mut().find(|x| x.skel == skel) {
+        if worn {
+            x.confirms = x.confirms.wrapping_add(1).max(1);
+            if !x.worn || x.confirms == 1 {
+                x.since = x.confirms;
+            }
+        } else {
+            x.lists.clear();
+        }
+        x.worn = worn;
+    }
+}
+
+/// Whether a list of bones may be ours to write into. A new one means the character was just dressed anew: its parts are
+/// the original's until it is seen (`set_worn`) that ours are on.
+fn trusted(lists: &mut Vec<(u64, u32)>, list: &[u16], confirms: u32, since: u32) -> bool {
+    if confirms == 0 {
+        return true;
+    }
+    let sum = list.iter().fold(list.len() as u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    match lists.iter().find(|l| l.0 == sum) {
+        Some(l) => l.1 == since || confirms != l.1,
+        None => {
+            if lists.len() >= 8 {
+                lists.remove(0);
+            }
+            lists.push((sum, confirms));
+            confirms == since
+        }
+    }
 }
 
 fn conj(q: [f32; 4]) -> [f32; 4] {
@@ -495,6 +711,16 @@ fn matrix(m: &Rigid) -> M34 {
         [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), m.t[1]],
         [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), m.t[2]],
     ]
+}
+
+/// `m`, but first everything `k` times as far from the line through `on` along `along` (length 1).
+fn thicker(m: M34, on: V3, along: V3, k: f32) -> M34 {
+    let s: [V3; 3] = core::array::from_fn(|i| core::array::from_fn(|j| (1.0 - k) * along[i] * along[j] + if i == j { k } else { 0.0 }));
+    let t: V3 = core::array::from_fn(|i| on[i] - dot3(s[i], on));
+    m.map(|r| {
+        let v = |c: V3| r[0] * c[0] + r[1] * c[1] + r[2] * c[2];
+        [v([s[0][0], s[1][0], s[2][0]]), v([s[0][1], s[1][1], s[2][1]]), v([s[0][2], s[1][2], s[2][2]]), v(t) + r[3]]
+    })
 }
 
 impl Body {
@@ -563,7 +789,7 @@ impl Body {
                     Some(k) if k < i => apply(&self.matrix_of(view, Source::Joint(k))?, j.at),
                     _ => apply(&m, place(j.bone)?),
                 };
-                Some(about(m.q, j.at, at))
+                Some(about(self.on_fur(view, i, m.q), j.at, at))
             }
             Source::Chain { chain, seg, anchor } => {
                 let a = self.moved(view, anchor)?;
@@ -572,6 +798,35 @@ impl Body {
                     _ => a,
                 })
             }
+        }
+    }
+
+    /// The turn of finger joint `i`: `q`, the game's, or round her tail's fur while she combs it.
+    fn on_fur(&self, view: &SkeletonBufferView, i: usize, q: [f32; 4]) -> [f32; 4] {
+        let Some((s, b)) = self.style.as_ref().and_then(|s| Some((s, s.sitting.as_ref()?))) else { return q };
+        let (mut k, mut nth) = (i, 0);
+        while let Some(up) = self.joints[k].before.filter(|&u| u < k) {
+            (k, nth) = (up, nth + 1);
+        }
+        let (w, hand, turn) = b.finger(nth, self.joints[k].at);
+        match s.bones[hand].filter(|_| w > 0.0).and_then(|h| self.moved(view, h)) {
+            Some(h) => {
+                let hers = quat_mul(h.q, turn);
+                let to = if (0..4).map(|i| q[i] * hers[i]).sum::<f32>() < 0.0 { -1.0 } else { 1.0 };
+                quat_normalize(core::array::from_fn(|i| q[i] + (to * hers[i] - q[i]) * w))
+            }
+            None => q,
+        }
+    }
+
+    /// Somewhere else, or not seen for a while: nothing of how it moved before counts.
+    fn fresh(&mut self) {
+        (self.at, self.tip) = (None, None);
+        if let Some(s) = &mut self.solver {
+            s.reset();
+        }
+        if let Some(l) = self.style.as_mut().and_then(|s| s.loco.as_mut()) {
+            l.reset();
         }
     }
 
@@ -603,16 +858,41 @@ impl Body {
             let per = if dt > 1e-4 { 1.0 / dt } else { 0.0 };
             let slow = (step[0] * step[0] + step[1] * step[1]).sqrt() * per < 0.35;
             s.busy = if slow && Style::occupied(&was) { 0.7 } else if slow { (s.busy - dt).max(0.0) } else { 0.0 };
-            s.loco.step(&loco::Input {
-                dt,
-                velocity: step.map(|v| (v * per).clamp(-60.0, 60.0)),
-                turn: (yaw * per).clamp(-20.0, 20.0),
-                weight: if s.busy > 0.0 { 0.0 } else { STYLE_WEIGHT.load(Relaxed) as f32 * 1e-3 },
-                arms: STYLE_ARMS.load(Relaxed) as f32 * 1e-3,
-                ground: 0.0,
-            }, &mut pose);
+            if let Some(l) = &mut s.loco {
+                match WISH.swap(0, Relaxed) {
+                    0 => {}
+                    n => l.play(n as usize - 1),
+                }
+                l.step(&loco::Input {
+                    drunk: DRUNK.load(Relaxed) as f32 * 1e-3,
+                    dt,
+                    velocity: step.map(|v| (v * per).clamp(-60.0, 60.0)),
+                    turn: (yaw * per).clamp(-20.0, 20.0),
+                    weight: if s.busy > 0.0 { 0.0 } else { STYLE_WEIGHT.load(Relaxed) as f32 * 1e-3 },
+                    arms: STYLE_ARMS.load(Relaxed) as f32 * 1e-3,
+                    hurry: STYLE_HURRY.load(Relaxed) && s.busy <= 0.0,
+                }, &mut pose);
+                MAKES.store(l.making().map_or(0, |(i, asked)| i as u32 + 1 + if asked { ASKED } else { 0 }), Relaxed);
+            }
+            crate::face_morph::MEAL.store((s.sip.step(view, &mut pose, dt) * 1000.0) as u32, Relaxed);
+            if let Some(b) = &mut s.sitting {
+                let wish = |w: &AtomicU32| w.load(Relaxed) as f32 * 1e-3;
+                let tail = self.solver.as_ref().filter(|_| PHYSICS.load(Relaxed)).and_then(|s| s.tail());
+                let began = b.step(sitting::Input { dt, groom: wish(&sitting::GROOM), doze: wish(&sitting::DOZE), tail }, &mut pose);
+                sitting::STROKES.fetch_add(began.stroke as u32, Relaxed);
+                sitting::JERKS.fetch_add(began.jerk as u32, Relaxed);
+            }
             for ((to, a), b) in s.shift.iter_mut().zip(&was).zip(&pose) {
                 *to = a.zip(*b).map(|(a, b)| about(quat_mul(b.q, conj(a.q)), a.t, b.t)).filter(|m| m.q.iter().chain(&m.t).all(|v| v.is_finite()));
+            }
+            // (Her feet as they are drawn; her tail as it was drawn last.)
+            let foot = |n: usize| pose.get(n).copied().flatten().map(|p| p.t);
+            if let (Some(tell), Some(hips), Some(l), Some(r)) = (*MOVED.lock(), foot(0), foot(17), foot(20)) {
+                let world = |v: V3| -> [f64; 3] { [at[0] + (right.x * v[0] + fwd.x * v[1] + up.x * v[2]) as f64, at[1] + (right.y * v[0] + fwd.y * v[1] + up.y * v[2]) as f64, at[2] + (right.z * v[0] + fwd.z * v[1] + up.z * v[2]) as f64] };
+                let tip = self.solver.as_ref().filter(|_| PHYSICS.load(Relaxed)).and_then(|s| s.tail()?.0.last().copied());
+                let was = core::mem::replace(&mut self.tip, tip);
+                let tail = tip.zip(was).filter(|_| dt > 1e-4).map(|(t, w)| ((0..3).map(|i| (t[i] - w[i]).powi(2)).sum::<f32>().sqrt() * per, world(t)));
+                tell(&Moves { dt, feet: [world(l), world(r)], hips: world(hips), tail });
             }
             self.style = Some(s);
         }
@@ -638,9 +918,20 @@ impl Body {
             let shape = SHAPE.lock().clone();
             let to_seat = seat_from(VEHICLE.load(Relaxed), at, [right, fwd, up]);
             let seat = shape.as_deref().zip(to_seat);
+            // Noises are places in the world; an ear wants a direction (from about her head).
+            let n = *SENSES.lock();
+            let toward = |p: [f64; 3]| -> V3 {
+                let d = [(p[0] - at[0]) as f32, (p[1] - at[1]) as f32, (p[2] - at[2]) as f32 - 0.6];
+                [right, fwd, up].map(|a| a.x * d[0] + a.y * d[1] + a.z * d[2])
+            };
+            let feel = Feel { heard: n.heard.map(|p| p.map(toward)), flat: n.flat, puff: n.puff, wet: n.wet, tipsy: DRUNK.load(Relaxed) as f32 * 1e-3, grounded: GROUNDED.load(Relaxed), groom: sitting::GROOM.load(Relaxed) as f32 * 1e-3, aboard: ABOARD.load(Relaxed).then(|| {
+                // (Without it she is in the middle: that decides only where her tail lies.)
+                let hips = anchors.first().filter(|a| a.t.iter().all(|x| x.is_finite())).map_or([0.0; 3], |a| a.t);
+                middle_from(match VEHICLE.load(Relaxed) { 0 => ENTERS.load(Relaxed), v => v }, at, [right, fwd, up], hips).unwrap_or([0.0; 3])
+            }) };
             s.step(&Frame { dt, moved: step, yaw, anchors: &anchors, capsules: &capsules, thighs, calm: CALM.load(Relaxed) as f32 * 1e-3,
                 ride: RIDE.load(Relaxed) as u32 as f32, mood: MOODS[(MOOD.load(Relaxed) as usize).min(MOODS.len() - 1)],
-                down, seat,
+                down, seat, feel,
             });
         }
     }
@@ -661,33 +952,55 @@ pub unsafe fn after(skel: usize, dst: usize, count: usize, bones: usize) {
     let Some(b) = all.iter_mut().find(|b| b.skel == skel) else { return };
     // SAFETY: `from_skeleton` checks the structures it reads.
     let Some(view) = (unsafe { SkeletonBufferView::from_skeleton(skel) }) else { return };
+    // Is it our body the game is about to draw with this? In other clothes (a costume for a scene) the same
+    // bones carry the original's own face and arms: ours written there would tear them apart.
+    let mut missing = 0;
+    for part in &mut b.parts {
+        for ((bone, _), place) in part.slots.iter().zip(&mut part.places) {
+            if list.get(*place as usize) != Some(bone) {
+                match list.iter().position(|x| x == bone) {
+                    Some(i) => *place = i as u32,
+                    None => missing += 1,
+                }
+            }
+        }
+    }
+    let new = missing == 0 && b.worn && !trusted(&mut b.lists, list, b.confirms, b.since);
+    if missing > 0 || !b.worn || new {
+        if !b.away {
+            crate::log!("skin slots: she wears something else ({count} bones, {missing} of ours not among them{}): left alone", if new { ", a new list" } else { "" });
+        }
+        b.away = true;
+        return;
+    }
+    if core::mem::take(&mut b.away) {
+        crate::log!("skin slots: she is back in her own ({count} bones)");
+        b.fresh();
+    }
     let physics = PHYSICS.load(Relaxed);
     if (physics && b.solver.is_some()) || b.style.is_some() {
         b.simulate(&view);
     }
-    let mut missing = 0;
     let mut parts = core::mem::take(&mut b.parts);
     for part in &mut parts {
-        for ((bone, source), place) in part.slots.iter().zip(&mut part.places) {
-            if list.get(*place as usize) != Some(bone) {
-                let Some(i) = list.iter().position(|x| x == bone) else {
-                    missing += 1;
-                    continue;
-                };
-                *place = i as u32;
-            }
+        for ((_, source), place) in part.slots.iter().zip(&part.places) {
             if let Some(m) = b.matrix_of(&view, *source).filter(|m| m.q.iter().chain(&m.t).all(|v| v.is_finite())) {
+                let mut m = matrix(&m);
+                if let (Source::Chain { chain, seg, .. }, Some(s), true) = (source, &b.solver, physics) {
+                    if let Some((on, along, k)) = s.girth(*chain, *seg) {
+                        m = thicker(m, on, along, k);
+                    }
+                }
                 // SAFETY: as above.
-                unsafe { *((dst + *place as usize * 0x30) as *mut M34) = matrix(&m) };
+                unsafe { *((dst + *place as usize * 0x30) as *mut M34) = m };
             }
         }
     }
     b.parts = parts;
     b.frames += 1;
-    if b.frames == 1 || (missing != b.missing && b.frames % 60 == 0) {
-        b.missing = missing;
+    if b.frames == 1 {
         let n: usize = b.parts.iter().map(|p| p.slots.len()).sum();
-        crate::log!("skin slots: {n} matrices written into the game's {count}, {missing} without a place");
+        crate::log!("skin slots: {n} matrices written into the game's {count}");
     }
 }
 
@@ -852,6 +1165,20 @@ const LIMBS: &[Row] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_list_waits_until_ours_are_seen_on_her() {
+        let (a, b, mut l) = ([1u16, 2, 3], [1u16, 2, 4], Vec::new());
+        // Nobody asks: as ever.
+        assert!(trusted(&mut l, &a, 0, 0) && l.is_empty());
+        // The first after she got ours is good, and stays so.
+        assert!(trusted(&mut l, &a, 5, 5) && trusted(&mut l, &a, 5, 5) && trusted(&mut l, &a, 6, 5));
+        // Another one: not before it is confirmed. Two in turn don't get in each other's way.
+        assert!(!trusted(&mut l, &b, 7, 5) && trusted(&mut l, &a, 7, 5) && !trusted(&mut l, &b, 7, 5));
+        assert!(trusted(&mut l, &b, 8, 5) && trusted(&mut l, &a, 8, 5));
+        for n in 0..40u16 { trusted(&mut l, &[n], 9, 5); }
+        assert!(l.len() <= 8);
+    }
     use crate::facial::TransformV;
 
     fn near(a: V3, b: V3) -> bool {
@@ -862,6 +1189,36 @@ mod tests {
     fn about_z(degrees: f32) -> [f32; 4] {
         let (s, c) = (degrees.to_radians() * 0.5).sin_cos();
         [0.0, 0.0, s, c]
+    }
+
+    #[test]
+    fn neck_and_head_bring_the_mouth_to_the_bottle() {
+        // Holo's: neck, head 10 cm over it, mouth 5 cm lower and 12 cm ahead; Lucia's lips 3 cm higher, 2 cm nearer.
+        let (neck, head) = ([0.0, 0.0, 0.0], [0.0, 0.02, 0.10]);
+        let (mouth, lips) = ([0.0, 0.14, 0.05], [0.0, 0.122, 0.082]);
+        let land = |share: f32| {
+            let (n, h) = reach_for(neck, head, mouth, lips, share);
+            let at = quat_rotate_vec3(n, head);
+            let o = quat_rotate_vec3(h, core::array::from_fn(|i| mouth[i] - head[i]));
+            let p: V3 = core::array::from_fn(|i| at[i] + o[i]);
+            (p, 2.0 * h[3].clamp(-1.0, 1.0).acos().to_degrees(), h[0])
+        };
+        let (p, turn, back) = land(1.0);
+        assert!(near(p, lips), "{p:?}");
+        assert!(turn > 5.0 && turn < 32.1 && back > 0.0, "her head goes back a little: {turn}");
+        let (p, turn, _) = land(0.0);
+        assert!(near(p, mouth) && turn < 0.1, "nothing to do: {p:?} {turn}");
+        // Something out of reach doesn't break her neck.
+        let (_, h) = reach_for(neck, head, mouth, [0.0, -0.5, 0.9], 1.0);
+        assert!(2.0 * h[3].abs().min(1.0).acos().to_degrees() < 32.2);
+    }
+
+    #[test]
+    fn fur_on_end_is_thicker_and_not_longer() {
+        let m = thicker(matrix(&Rigid { q: [0.0, 0.0, 0.0, 1.0], t: [1.0, 0.0, 0.0] }), [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], 1.5);
+        let at = |p: V3| -> V3 { m.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]) };
+        assert!(near(at([0.0, 0.3, 1.0]), [1.0, 0.3, 1.0]), "the middle line stays");
+        assert!(near(at([0.1, 0.3, 1.2]), [1.15, 0.3, 1.3]), "{:?}", at([0.1, 0.3, 1.2]));
     }
 
     #[test]
@@ -936,7 +1293,7 @@ mod tests {
         }
         let body = Body {
             skel: 1, ped: 1, bind: bind.iter().map(|p| Some((*p, [0.0, 0.0, 0.0, 1.0]))).collect(), parts: Vec::new(), joints, solver: None, anchors: Vec::new(),
-            capsules: Vec::new(), thighs: None, at: None, time: 0, last: 0.0, style: None, frames: 0, missing: 0,
+            capsules: Vec::new(), thighs: None, at: None, tip: None, time: 0, last: 0.0, style: None, frames: 0, worn: true, away: false, confirms: 0, since: 0, lists: Vec::new(),
         };
         let place: Vec<V3> = (0..3).map(|i| apply(&body.matrix_of(&view, Source::Joint(i)).unwrap(), hers[i])).collect();
         assert!(near(place[0], game[1]), "the knuckle: {:?}, the game's {:?}", place[0], game[1]);

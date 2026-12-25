@@ -159,6 +159,45 @@ fn held_by<'g>(g: &'g Game<'_>, ped: &Ped<'_>) -> Vec<viper::Object<'g>> {
 
 // --- The character -----------------------------------------------------------------------------------------
 
+/// Getting out of clothes the game put on.
+#[derive(Default)]
+struct Costume {
+    /// The outfit asked for, and since when (ms).
+    wait: Option<(viper::appearance::ModelOutfit, u64)>,
+    /// How often it was put on without our parts coming back, and when last.
+    tries: u32,
+    last: u64,
+    /// How often they did come back of late, and since when that is counted: a scene may insist on its costume.
+    backs: u32,
+    since: u64,
+}
+
+/// An outfit said to be on may take this long until all its parts are loaded, ms. (Asking again begins that anew.)
+const LOADS: u64 = 6000;
+/// So many frames an outfit has for its parts to appear before it is taken for one without ours.
+const PATIENCE: u32 = 30;
+/// So often within `INSISTS` ms she gets out of a costume; then the scene has its way.
+const BACKS: u32 = 6;
+const INSISTS: u64 = 20_000;
+
+impl Costume {
+    /// Our parts are on again.
+    fn done(&mut self, now: u64) {
+        if self.wait.take().is_none() && self.tries == 0 {
+            return;
+        }
+        if now.saturating_sub(self.since) > INSISTS {
+            (self.backs, self.since) = (0, now);
+        }
+        (self.tries, self.last) = (0, 0);
+        self.backs += 1;
+    }
+
+    fn given_up(&self, now: u64) -> bool {
+        self.tries >= 2 || self.backs >= BACKS && now.saturating_sub(self.since) <= INSISTS
+    }
+}
+
 pub struct Character {
     pub lead: &'static Lead,
     file: Watched,
@@ -197,6 +236,9 @@ pub struct Character {
     unhide_in: u32,
     /// Frames since they were made see-through for a change of outfit (None: they aren't).
     veiled: Option<u32>,
+    /// Whom we made invisible.
+    hidden: Option<ScriptHandle>,
+    costume: Costume,
     follow_hold: u32,
     /// The files said to be unusable, each once.
     told: Vec<String>,
@@ -255,6 +297,8 @@ impl Character {
             install_hold: 0,
             unhide_in: 0,
             veiled: None,
+            hidden: None,
+            costume: Costume::default(),
             follow_hold: 0,
             told: Vec::new(),
             frames: 0,
@@ -314,6 +358,7 @@ impl Character {
         self.tick_debug_camera(g);
         tick_debug_ride(g);
         self.companion.remove(g, &WAGON);
+        self.show(g);
         self.restore(g);
         skin_hook::close();
     }
@@ -578,18 +623,36 @@ impl Character {
         }
         self.swap_key = None;
         self.failed_ped = None;
+        self.follow_hold = 0;
+        self.costume = Costume::default();
+        self.redressed = false;
     }
 
     /// Between two outfits nothing of them is drawn, from before the old one comes off until the new one
     /// is on: otherwise the original flashes up.
-    fn veil(&mut self, me: &Ped<'_>) {
-        let _ = me.set_alpha(0);
+    fn veil(&mut self, g: &Game<'_>, me: &Ped<'_>) {
+        self.hide(g, me);
         self.veiled = Some(self.veiled.map_or(0, |n| n.saturating_add(1)));
     }
 
-    fn unveil(&mut self, me: &Ped<'_>) {
-        if self.veiled.take().is_some() {
-            let _ = me.reset_alpha();
+    /// Nothing of `me` is drawn until [`show`](Self::show), whoever is played by then.
+    fn hide(&mut self, g: &Game<'_>, me: &Ped<'_>) {
+        let Ok(h) = me.entity().handle() else { return };
+        if self.hidden.is_some_and(|was| was != h) {
+            self.show(g);
+        }
+        if me.set_alpha(0).is_ok() {
+            self.hidden = Some(h);
+        }
+    }
+
+    fn show(&mut self, g: &Game<'_>) {
+        (self.veiled, self.unhide_in, self.install_hold) = (None, 0, 0);
+        // (The player's other self beside them is kept from sight for another reason.)
+        if let Some(h) = self.hidden.take().filter(|h| !self.parked.contains(h)) {
+            if let Ok(e) = g.entity_from_handle(h) {
+                let _ = e.reset_alpha();
+            }
         }
     }
 
@@ -602,12 +665,136 @@ impl Character {
         }
     }
 
+    /// The game has put something on the character that our parts aren't in, as it does for some scenes: back into
+    /// the outfit they are in. Nothing of them is drawn meanwhile. Where that doesn't help they stay as the game has them.
+    fn tick_costume(&mut self, g: &Game<'_>, me: &Ped<'_>) {
+        let now = viper_rt::sys::now_ms();
+        let c = &mut self.costume;
+        if c.wait.is_none() && !c.given_up(now) && now.saturating_sub(c.last) > LOADS {
+            match viper::appearance::ModelOutfit::default_for(g, self.lead.model) {
+                Ok(o) => c.wait = Some((o, now)),
+                Err(e) => {
+                    viper::log!("a costume; the default outfit: {e}");
+                    (c.tries, c.last) = (2, now);
+                }
+            }
+        }
+        if let Some((o, since)) = c.wait {
+            let done = matches!(o.apply_now(me), Ok(true));
+            if done || now.saturating_sub(since) > 2500 {
+                viper::log!("a costume without room for the model: {}", if done { "back into the default outfit" } else { "the default outfit didn't load" });
+                c.wait = None;
+                (c.tries, c.last) = (if done { c.tries + 1 } else { 2 }, now);
+            }
+        }
+        // (Once; if that wasn't enough they are to be seen while it is tried again.)
+        if c.wait.is_some() && c.tries == 0 || c.tries == 1 && now.saturating_sub(c.last) <= LOADS {
+            self.veil(g, me);
+        } else {
+            self.show(g);
+        }
+    }
+
+    /// Looks after the model that is on, whatever the game does with the character's clothes. Whether it is on and
+    /// whole now. `scene`: nothing is built while one plays.
+    fn follow(&mut self, g: &Game<'_>, me: &Ped<'_>, dh: usize, scene: bool) -> bool {
+        let now = viper_rt::sys::now_ms();
+        let Some(swap) = self.swap.as_mut() else { return false };
+        let worn = swap.is_worn(me);
+        if !swap.render_data_moved() && self.swap_key.as_ref().is_none_or(|k| k.0 == dh) {
+            self.follow_hold = 0;
+            return true;
+        }
+        self.follow_hold = self.follow_hold.saturating_add(1);
+        let held = self.follow_hold;
+        if held == 1 || held % 300 == 0 {
+            viper::log!("waiting for a matching outfit, frame {held}");
+        }
+        // (Most outfits have room for ours, as soon as they are loaded: until then nothing, rather than the original.)
+        if held < PATIENCE && !worn && !self.costume.given_up(now) {
+            self.veil(g, me);
+        }
+        if held < 3 || (held > PATIENCE && held % 15 != 0 && self.hidden.is_none()) {
+            return false;
+        }
+        let Some(swap) = self.swap.as_mut() else { return false };
+        if swap.rebind_outfit(me).is_some() && swap.is_worn(me) {
+            if let Some(k) = &mut self.swap_key {
+                k.0 = dh;
+            }
+            self.follow_hold = 0;
+            self.costume.done(now);
+            // The original's hair came with the clothes. Taking it off changes them once more: not seen, if she isn't.
+            if hair::strip(g, me) > 0 && self.hidden.is_some() {
+                self.unhide_in = INSTALL_HOLD_FRAMES;
+            } else if self.unhide_in == 0 {
+                self.show(g);
+            }
+            return true;
+        }
+        if held < PATIENCE {
+            return false;
+        }
+        if worn {
+            // (Ours is on, only something about it can't be set right.)
+            self.show(g);
+            return false;
+        }
+        // Another body, or its parts have been loaded anew: this one can't come back, only a new one can.
+        let lost = !self.swap.as_ref().is_some_and(|s| s.can_return(me));
+        if !lost && !self.costume.given_up(now) {
+            self.tick_costume(g, me);
+        } else if !scene && (lost || self.costume.tries >= 2 && now.saturating_sub(self.costume.last) > LOADS) {
+            viper::log!("the model can't be put back on ({}): it is built anew", if lost { "the character's parts are new ones" } else { "another costume" });
+            self.show(g);
+            self.restore(g);
+        } else {
+            self.show(g);
+        }
+        false
+    }
+
+    /// The model is on: what is to be done for it each frame.
+    fn wear(&mut self, g: &Game<'_>, me: &Ped<'_>) {
+        if self.unhide_in > 0 {
+            self.unhide_in -= 1;
+        }
+        if self.unhide_in == 0 && (self.hidden.is_some() || self.veiled.is_some()) {
+            self.show(g);
+        }
+        // The game puts the lead's own hair back on now and then (getting out of a vehicle does).
+        if self.frames % 60 == 0 {
+            hair::strip(g, me);
+        }
+        let Some(swap) = self.swap.as_mut() else { return };
+        swap.tick_texture(g);
+        swap.tick_flex(me, viper_rt::sys::now_ms() as u64);
+    }
+
+    /// While a scene plays: nothing is built, but what is on is looked after.
+    fn tick_scene(&mut self, g: &Game<'_>) {
+        let me = g.player().ok().filter(|me| me.model().is_ok_and(|m| m.hash() == self.lead.model.hash()));
+        let Some(me) = me else {
+            // Someone else's turn.
+            self.show(g);
+            self.costume = Costume::default();
+            return;
+        };
+        let dh = native_mesh::ped_draw_handler(&me);
+        // (Another model chosen meanwhile is put on after the scene.)
+        if dh != 0 && self.follow(g, &me, dh, true) {
+            self.wear(g, &me);
+        }
+    }
+
     /// Returns whether the player wears the model.
     fn tick_player_mesh(&mut self, g: &Game<'_>) -> bool {
+        if self.native && self.enabled && self.swap.is_some() && (g.cutscene_active() || AS_SCENE.load(Relaxed)) {
+            self.tick_scene(g);
+            return self.swap.is_some();
+        }
         if !self.native || !self.enabled || g.cutscene_active() {
-            if let Some(me) = g.player().ok().filter(|_| self.veiled.is_some()) {
-                self.unveil(&me);
-            }
+            self.show(g);
             if self.swap.is_some() && !(self.native && self.enabled) {
                 self.restore(g);
             }
@@ -621,7 +808,8 @@ impl Character {
         };
         // Someone else is played now.
         if cur_model.hash() != self.lead.model.hash() {
-            self.veiled = None;
+            self.show(g);
+            self.costume = Costume::default();
             if self.swap.is_some() {
                 self.restore(g);
             }
@@ -635,45 +823,21 @@ impl Character {
         }
         let ped_ptr = dh;
 
-        if let Some(swap)=self.swap.as_mut() {
-            if self.swap_key.as_ref().is_some_and(|(_,path)|*path==glb_path) &&
-                (swap.render_data_moved() || self.swap_key.as_ref().is_some_and(|(p,_)|*p!=dh)) {
-                if self.unhide_in>0 {let _=me.reset_alpha(); self.unhide_in=0;}
-                self.follow_hold=self.follow_hold.saturating_add(1);
-                if self.follow_hold==1 || self.follow_hold%300==0 {
-                    viper::log!("waiting for a matching outfit, frame {}", self.follow_hold);
-                }
-                if self.follow_hold<3 || (self.follow_hold>30 && self.follow_hold%15!=0) {return true;}
-                if swap.rebind_outfit(&me).is_none(){return true;}
-                self.swap_key=Some((dh,glb_path.clone()));
-            }
-            self.follow_hold=0;
-        }
-        if let Some(ref mut swap) = self.swap {
-            if self.swap_key.as_ref().is_some_and(|(p, path)| *p == ped_ptr && *path == glb_path) {
-                // Installed: the next install dresses the character again.
-                self.redressed = false;
-                self.install_hold = 0;
-                if self.unhide_in > 0 {
-                    self.unhide_in -= 1;
-                    if self.unhide_in == 0 {
-                        self.veiled = None;
-                        let _ = me.reset_alpha();
+        if self.swap.is_some() {
+            if self.swap_key.as_ref().is_some_and(|k| k.1 == glb_path) {
+                if self.follow(g, &me, dh, false) {
+                    // Installed: the next install dresses the character again.
+                    self.redressed = false;
+                    self.install_hold = 0;
+                    self.wear(g, &me);
+                    if skin_hook::RECORD_MOTION.load(Relaxed) {
+                        skin_hook::record_of(me.handle().map_or(0, |id| viper_rt::engine::entity_from_script_handle(id.0)));
                     }
                 }
-                // The game puts the lead's own hair back on now and then (getting out of a vehicle does).
-                if self.frames % 60 == 0 && !g.cutscene_active() {
-                    hair::strip(g, &me);
-                }
-                swap.tick_texture(g);
-                swap.tick_flex(&me,viper_rt::sys::now_ms() as u64);
-                if skin_hook::RECORD_MOTION.load(Relaxed) {
-                    skin_hook::record_of(me.handle().map_or(0, |id| viper_rt::engine::entity_from_script_handle(id.0)));
-                }
-                return true;
+                return self.swap.is_some();
             }
             // Another outfit: a few frames without anything of them first.
-            self.veil(&me);
+            self.veil(g, &me);
             if self.veiled < Some(VEIL_FRAMES) {
                 return true;
             }
@@ -681,13 +845,13 @@ impl Character {
         }
 
         if self.failed_ped == Some(ped_ptr) {
-            self.unveil(&me);
+            self.show(g);
             return false;
         }
         // (Something that keeps the new one from coming mustn't leave them unseen.)
         match self.veiled {
-            Some(n) if n < VEIL_MOST => self.veil(&me),
-            Some(_) => self.unveil(&me),
+            Some(n) if n < VEIL_MOST => self.veil(g, &me),
+            Some(_) => self.show(g),
             None => {}
         }
         if viper_rt::sys::now_ms() < self.retry_at {
@@ -716,7 +880,7 @@ impl Character {
         // of it in flight on the GPU (old counts with new data read past the buffers: a GPU page
         // fault and the game closing). Draw nothing of the character for a few frames first.
         if self.install_hold < INSTALL_HOLD_FRAMES {
-            let _ = me.set_alpha(0);
+            self.hide(g, &me);
             self.install_hold += 1;
             return false;
         }
@@ -761,9 +925,7 @@ impl Character {
                 true
             }
             None => {
-                self.veiled = None;
-                let _ = me.reset_alpha();
-                self.install_hold = 0;
+                self.show(g);
                 let note = native_mesh::last_install_note();
                 let unexplained = note.is_empty();
                 let why = if unexplained { String::from("the in-game mesh swap was refused") } else { note };
@@ -867,6 +1029,22 @@ impl Character {
             } else {
                 (pos + away * 3.5 + Vec3::new(0.0, 0.0, 1.4), np + Vec3::new(0.0, 0.0, -0.1))
             }
+        } else if self.cam_mode == 8 {
+            // `debug_camera = "above"`: down on her from beside and above, whichever way she lies.
+            let hips = viper::bone_rig::posed_objects(native_mesh::ped_skeleton(&me), &[0]).and_then(|v| v.first().map(|h| h.0)).unwrap_or([0.0; 3]);
+            let at = pos + r * hips[0] + f * hips[1] + u * hips[2];
+            let turn = self.cam_turn.to_radians();
+            (at + Vec3::new(turn.cos(), turn.sin(), 1.1) * (self.cam_far * 0.67), at)
+        } else if self.cam_mode == 9 || self.cam_mode == 10 {
+            // `debug_camera = "low"`: from beside a vehicle, close to the road; `"lap"`: from ahead of her, in the cabin.
+            let hips = viper::bone_rig::posed_objects(native_mesh::ped_skeleton(&me), &[0]).and_then(|v| v.first().map(|h| h.0)).unwrap_or([0.0; 3]);
+            let at = pos + r * hips[0] + f * hips[1] + u * hips[2];
+            let turn = self.cam_turn.to_radians();
+            if self.cam_mode == 9 {
+                (at + (r * turn.cos() + f * turn.sin()) * self.cam_far - u * 0.30, at - u * 0.25)
+            } else {
+                (at + f * (0.78 * turn.cos()) + r * (0.78 * turn.sin()) + u * 0.62, at + f * 0.22)
+            }
         } else if self.cam_mode >= 5 {
             // `debug_camera = "hand"` (`"hand_l"`: the left one): that hand from half a metre away.
             let left = self.cam_mode == 6;
@@ -963,6 +1141,9 @@ impl Character {
             Some("side") => 2,
             Some("back") => 3,
             Some("npc") => 4,
+            Some("above") => 8,
+            Some("low") => 9,
+            Some("lap") => 10,
             Some("hand") => 5,
             Some("hand_l") => 6,
             _ => 0,
@@ -1001,6 +1182,10 @@ impl Character {
 /// `debug_native = "ride:..."`: what she is to be put on, as soon as it is loaded.
 static RIDE_WISH: std::sync::Mutex<Option<viper::Model>> = std::sync::Mutex::new(None);
 
+/// `debug_native = "park:KEY/SEAT"`: set down before her, and she gets in by the door (seat -1: the driver's, 0: beside).
+static PARK_SEAT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static PARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn tick_debug_ride(g: &Game<'_>) {
     let mut wish = RIDE_WISH.lock().unwrap_or_else(|e| e.into_inner());
     let Some(model) = *wish else { return };
@@ -1009,7 +1194,15 @@ fn tick_debug_ride(g: &Game<'_>) {
     match g.spawn_vehicle(model, at, heading) {
         Err(viper::Error::ModelStreaming) => {}
         Ok(v) => {
-            viper::log!("debug_native: on {model}: {:?}", me.enter(&v));
+            if PARKED.load(std::sync::atomic::Ordering::Relaxed) {
+                // TASK_ENTER_VEHICLE: for ever, that seat, walking, by the door.
+                let (Ok(p), Ok(v)) = (me.entity().handle(), v.entity().handle()) else { return };
+                let seat = PARK_SEAT.load(std::sync::atomic::Ordering::Relaxed) as i64 as u64;
+                crate::natives::queue(0xB92F_6357_3DF1_AF55, vec![p.0[0], p.0[1], v.0[0], v.0[1], -1i64 as u64, seat, 1.0f32.to_bits() as u64, 1]);
+                viper::log!("debug_native: {model} stands there, she gets in");
+            } else {
+                viper::log!("debug_native: on {model}: {:?}", me.enter(&v));
+            }
             *wish = None;
         }
         Err(e) => {
@@ -1025,7 +1218,11 @@ fn tick_debug_ride(g: &Game<'_>) {
 /// whole number. A bottle for her right hand (ATTACH_ENTITY_TO_ENTITY):
 /// `0x54F86920946442C7, spawn:<key>, ped, bone:PH_R_Hand, v:0/0/0, v:0/0/0, 0, 0, 0, 0, 2`.
 /// `visit:<key>/0.7` alone instead puts the player 0.7 m in front of the nearest prop of that model, and
+/// `gesture:N` has her make one (counted from 0; `N/anything` to ask again), and
 /// `ride:NAME` on a new vehicle of that name (or `0x` key; `ride:?` logs them all).
+/// `costume:N` (test): from now on it goes as in a scene.
+static AS_SCENE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn debug_native(g: &Game<'_>, line: &str) {
     static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1046,7 +1243,51 @@ fn debug_native(g: &Game<'_>, line: &str) {
         let done = me.entity().set_position(stand).and_then(|()| me.entity().set_heading(x.atan2(-y)));
         return viper::log!("debug_native: the prop {key:#x} is at {to:?}, she at {stand:?} now ({done:?})");
     }
-    if let Some(name) = line.strip_prefix("ride:") {
+    if let Some(n) = line.strip_prefix("gesture:").and_then(|n| n.split('/').next()?.parse::<u32>().ok()) {
+        viper::log!("debug_native: gesture {n}, {:?}", viper::skin_slots::GESTURES.lock().get(n as usize));
+        viper::skin_slots::WISH.store(n + 1, Relaxed);
+        return;
+    }
+    if let Some(n) = line.strip_prefix("costume:") {
+        // `costume:N` puts the player into that one of the model's outfits, `costume:N/scene` as in a scene, `costume:?` logs them.
+        let Ok(model) = g.player().and_then(|p| p.model()) else { return };
+        let all = viper::outfit_drawables::ped_model_outfit_presets(model.hash());
+        let (n, how) = n.split_once('/').unwrap_or((n, ""));
+        AS_SCENE.store(how == "scene", Relaxed);
+        let Some(p) = n.parse::<usize>().ok().and_then(|n| all.get(n)) else {
+            return viper::log!("debug_native: {} outfits: {:x?}", all.len(), all.iter().map(|p| p.hash).collect::<Vec<_>>());
+        };
+        let o = viper::appearance::ModelOutfit::asset_for(g, model, p.hash);
+        viper::log!("debug_native: into outfit {n} of {}, {:#x}: {}", all.len(), p.hash, o.is_ok());
+        if let Ok(o) = o {
+            fn on(g: &Game<'_>, o: viper::appearance::ModelOutfit, left: u32) {
+                let done = g.player().and_then(|p| o.apply_now(&p));
+                if left > 0 && !matches!(done, Ok(true)) {
+                    g.after(100, move |g| { on(g, o, left - 1); Ok(()) });
+                } else {
+                    viper::log!("debug_native: the outfit is on: {done:?}");
+                }
+            }
+            on(g, o, 60);
+        }
+        return;
+    }
+    if line.starts_with("fall") {
+        // (Test runs have her unhurtable.)
+        if let Some(h) = g.player().ok().and_then(|p| p.entity().handle().ok()) {
+            crate::natives::queue(crate::natives::SET_ENTITY_INVINCIBLE, vec![h.0[0], h.0[1], 0]);
+            crate::natives::queue(crate::natives::SET_ENTITY_CAN_BE_DAMAGED, vec![h.0[0], h.0[1], 1]);
+        }
+        g.after(400, |g| {
+            viper::log!("debug_native: she falls: {:?}", g.player().and_then(|p| p.kill()));
+            Ok(())
+        });
+        return;
+    }
+    PARKED.store(line.starts_with("park:"), std::sync::atomic::Ordering::Relaxed);
+    if let Some(name) = line.strip_prefix("ride:").or(line.strip_prefix("park:")) {
+        let (name, seat) = name.split_once('/').unwrap_or((name, "-1"));
+        PARK_SEAT.store(seat.trim().parse().unwrap_or(-1), std::sync::atomic::Ordering::Relaxed);
         if name == "?" {
             for v in g.vehicle_models() {
                 viper::log!("vehicle {:#x} {}", v.model.hash(), v.label());

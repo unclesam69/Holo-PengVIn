@@ -31,6 +31,7 @@ static HOLO: Lead = Lead {
         ("White dress and braid", "HoloDress.glb"),
         ("Bakery, with apron", "HoloBakery.glb"),
         ("Travelling clothes (older model)", "HoloFlow.glb"),
+        ("Myuri, her daughter", "Myuri.glb"),
     ],
 };
 

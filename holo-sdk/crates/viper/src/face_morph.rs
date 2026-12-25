@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use viper_rt::sys::Mutex;
 
+use crate::skin_slots::MAKES;
 use crate::facial::{bones, quat_mul, FacialPose, FacialPreset, SkeletonBufferView, TransformV};
 use crate::native_mesh::{skeleton_bone_index, BuiltSoaVb};
 
@@ -30,6 +31,8 @@ pub static FACE_SHAPES: Mutex<Option<FaceShapes>> = Mutex::new(None);
 pub static FACE_HOLD: AtomicU32 = AtomicU32::new(0);
 /// toml `face_animation` (default on).
 pub static FACE_ANIMATION: AtomicBool = AtomicBool::new(true);
+/// Where the model's mouth is in the rest pose, object space (between the lips, at their front).
+pub static MOUTH: Mutex<Option<V3>> = Mutex::new(None);
 /// The expression shown, a place in [`EXPRESSIONS`], and how strongly (thousandths).
 static SHOWN: AtomicUsize = AtomicUsize::new(0);
 static STRENGTH: AtomicU32 = AtomicU32::new(1000);
@@ -126,6 +129,7 @@ channels! {
     Frown "frown" Shout "shout" Gasp "gasp" MouthShy "mouth_shy"
     A "a" I "i" U "u" E "e" O "o"
     BrowFront "brow_front"
+    Blush "blush"
 }
 const N: usize = NAMES.len();
 const PAIRED: usize = Ch::LookLeft as usize;
@@ -209,9 +213,16 @@ pub const EXPRESSIONS: &[Expression] = &[
     },
     Expression { id: "wink_left", label: "Wink, left eye", mix: &[(Ch::Smile, 1.0)], one: &[(Ch::EyeSmileL, 1.0), (Ch::BrowDownL, 0.4), (Ch::BrowUpR, 0.3)], needs: &[Ch::EyeSmileL] },
     Expression { id: "wink_right", label: "Wink, right eye", mix: &[(Ch::Smile, 1.0)], one: &[(Ch::EyeSmileR, 1.0), (Ch::BrowDownR, 0.4), (Ch::BrowUpL, 0.3)], needs: &[Ch::EyeSmileR] },
+    Expression { id: "tipsy", label: "Tipsy", mix: &[(Ch::Smile, 0.9), (Ch::EyeHalfL, 0.6), (Ch::EyeSoftL, 0.3), (Ch::BrowWorryL, 0.45)], needs: &[Ch::EyeHalfL, Ch::Smile], ..NOTHING },
+    Expression { id: YAWNING, label: "Yawning", mix: &[(Ch::Gasp, 0.9), (Ch::A, 0.35), (Ch::BlinkL, 1.0), (Ch::BrowWorryL, 0.6)], needs: &[Ch::A], ..NOTHING },
+    Expression { id: ASLEEP, label: "Asleep", mix: &[(Ch::BlinkL, 1.0), (Ch::Smile, 0.3)], needs: &[Ch::BlinkL], ..NOTHING },
     Expression { id: TALKING, label: "Talking", needs: &[Ch::A], ..NOTHING },
 ];
 const TALKING: &str = "talking";
+/// Only while she yawns: nothing to walk about with.
+const YAWNING: &str = "yawning";
+/// The same: only while she dozes.
+const ASLEEP: &str = "asleep";
 
 impl Expression {
     fn mix(&self) -> Mix {
@@ -255,7 +266,7 @@ pub fn has_shapes() -> bool {
 pub fn offered() -> Vec<&'static Expression> {
     let shapes = FACE_SHAPES.lock();
     let Some(s) = shapes.as_ref().filter(|_| FACE_ANIMATION.load(Relaxed)) else { return Vec::new() };
-    EXPRESSIONS.iter().filter(|e| e.needs.is_empty() || e.needs.iter().any(|&c| s.has(c))).collect()
+    EXPRESSIONS.iter().filter(|e| e.id != YAWNING && e.id != ASLEEP).filter(|e| e.needs.is_empty() || e.needs.iter().any(|&c| s.has(c))).collect()
 }
 
 /// The toml's single values (`facial_smile` and so on), on top of everything.
@@ -459,6 +470,12 @@ pub struct FaceAnim {
     game: Mix,
     set: Mix,
     free: f32,
+    /// Something at her mouth, and how good it was.
+    meal: [f32; 2],
+    /// The blush there should be, and the one there is.
+    blush: [f32; 2],
+    /// How quickly one expression turns into another, s.
+    pace: f32,
     gaze: [f32; 2],
     open: f32,
     vowel: [f32; 2],
@@ -478,6 +495,29 @@ fn swap_xz(v: V3) -> V3 {
 }
 fn length(v: V3) -> f32 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// An expression for the moment (a place in [`EXPRESSIONS`]; 0: none), over the one chosen in the menu: she is
+/// startled, or plays a gesture that has a face to it.
+pub static MOMENT: AtomicUsize = AtomicUsize::new(0);
+/// Thousandths: how much she is eating or drinking, and how good it is.
+pub static MEAL: AtomicU32 = AtomicU32::new(0);
+pub static RELISH: AtomicU32 = AtomicU32::new(0);
+/// Thousandths: how much she blushes, whatever her face says. (tools/holo_blush.py makes the marks: up to
+/// about 550 nothing shows, then a flush, from 650 to 850 strokes grow on it.)
+pub static BLUSH: AtomicU32 = AtomicU32::new(0);
+
+/// The place of an expression in the list, for [`MOMENT`].
+pub fn place_of(id: &str) -> usize {
+    EXPRESSIONS.iter().position(|e| e.id == id).unwrap_or(0)
+}
+
+/// What she shows now: the moment's face, else the chosen one.
+pub fn now_shown() -> &'static Expression {
+    match MOMENT.load(Relaxed) {
+        0 => shown(),
+        i => &EXPRESSIONS[i.min(EXPRESSIONS.len() - 1)],
+    }
 }
 
 /// The model's shape for a channel: its own, or its half of one for both sides. `side`: +1 if her left is
@@ -586,6 +626,21 @@ impl FaceAnim {
         if verts.is_empty() {
             return None;
         }
+        // Her mouth: the middle of what opens it, as far forward as her lips are there. (The rest pose faces -y.)
+        let opens = [Ch::A, Ch::O, Ch::Smile].iter().map(|&c| &own[c as usize]).find(|s| !s.is_empty());
+        let mouth = opens.and_then(|s| {
+            let (mut at, mut sum) = ([0.0f32; 3], 0.0);
+            for (n, d) in s {
+                let (p, w) = (swap_xz(verts[*n as usize].1), length(*d));
+                sum += w;
+                (0..3).for_each(|i| at[i] += p[i] * w);
+            }
+            let at = at.map(|v| v / sum);
+            let front = s.iter().map(|(n, _)| swap_xz(verts[*n as usize].1)).filter(|p| (p[2] - at[2]).abs() < 0.012 && (p[0] - at[0]).abs() < 0.012).map(|p| p[1]).fold(at[1], f32::min);
+            (sum > 0.0).then_some([at[0], front + 0.004, at[2] + 0.003])
+        });
+        crate::log!("face animation: her mouth is at {mouth:.3?} in the rest pose");
+        *MOUTH.lock() = mouth;
         let instead = instead(|c| !own[c as usize].is_empty());
         let lacks: Vec<&str> = (0..N).filter(|&c| own[c].is_empty()).map(|c| NAMES[c]).collect();
         crate::log!("face animation: {} vertices, {} shapes (not there: {}), glb fit error {:.1} mm", verts.len(), N - lacks.len(), lacks.join(" "), worst * 1000.0);
@@ -605,6 +660,9 @@ impl FaceAnim {
             game: [0.0; N],
             set: [0.0; N],
             free: 1.0,
+            meal: [0.0; 2],
+            blush: [0.0; 2],
+            pace: 0.09,
             gaze: [0.0; 2],
             open: 0.0,
             vowel: [0.0; 2],
@@ -657,7 +715,10 @@ impl FaceAnim {
             crate::log!("face animation: {} of 15 of the game's face bones", self.marks.0.iter().flatten().count());
         }
         let s = self.marks.read(&view);
-        let w = self.weights(&s, dt.clamp(0.0, 0.1), shown(), STRENGTH.load(Relaxed) as f32 * 1e-3, &ADDED.lock(), FACE_HOLD.load(Relaxed));
+        self.pace = if MAKES.load(Relaxed) != 0 || self.pace > 0.09 && MOMENT.load(Relaxed) == 0 { 0.24 } else { 0.09 };
+        self.meal = [MEAL.load(Relaxed) as f32 * 1e-3, RELISH.load(Relaxed) as f32 * 1e-3];
+        self.blush[0] = BLUSH.load(Relaxed) as f32 * 1e-3;
+        let w = self.weights(&s, dt.clamp(0.0, 0.1), now_shown(), STRENGTH.load(Relaxed) as f32 * 1e-3, &ADDED.lock(), FACE_HOLD.load(Relaxed));
         self.write(&w, out);
         self.frames += 1;
         if self.frames == 120 || self.frames % 1200 == 0 {
@@ -682,10 +743,30 @@ impl FaceAnim {
         let chosen = face.mix();
         for c in 0..N {
             toward(&mut self.game[c], said.mix[c], 0.12);
-            toward(&mut self.set[c], chosen[c] * strength, 0.09);
+            // (The face to a gesture comes and goes with it; a startled one is there at once.)
+            toward(&mut self.set[c], chosen[c] * strength, self.pace);
         }
-        toward(&mut self.free, if chosen.iter().any(|v| *v > 0.0) { 0.0 } else { 1.0 }, 0.09);
+        toward(&mut self.free, if chosen.iter().any(|v| *v > 0.0) { 0.0 } else { 1.0 }, self.pace);
+        let blush = self.blush[0].min(1.0);
+        toward(&mut self.blush[1], blush, 0.17);
         let mut m: Mix = core::array::from_fn(|c| (self.game[c] * self.free + self.set[c] + added[c]).clamp(0.0, 1.0));
+
+        // Eating and drinking: lips open for it, eyes half shut; then she enjoys it.
+        let [at, good] = self.meal;
+        if at > 0.01 || good > 0.01 {
+            let more = |m: &mut Mix, c: Ch, v: f32| m[c as usize] = m[c as usize].max(v);
+            for c in [Ch::EyeSoftL, Ch::EyeSoftR] {
+                more(&mut m, c, 0.7 * at);
+            }
+            more(&mut m, Ch::O, 0.45 * at);
+            for c in [Ch::EyeSmileL, Ch::EyeSmileR] {
+                more(&mut m, c, good * (1.0 - at));
+            }
+            more(&mut m, Ch::Smile, 0.8 * good * (1.0 - at));
+            for c in [Ch::Smug, Ch::Frown, Ch::MouthShy, Ch::CornerDownL, Ch::CornerDownR, Ch::BrowAngryL, Ch::BrowAngryR] {
+                m[c as usize] *= 1.0 - at.max(good);
+            }
+        }
 
         // Talking.
         let (mut open, mut round, mut wide) = (said.open, said.round, said.wide);
@@ -715,7 +796,7 @@ impl FaceAnim {
         // Eyes. A shut lid is shut: nothing else moves it.
         let blink = self.timer(said.lids[0].max(said.lids[1]));
         for i in 0..2 {
-            let mut shut = said.lids[i].max(blink).max(added[Ch::BlinkL as usize + i]);
+            let mut shut = said.lids[i].max(blink).max(added[Ch::BlinkL as usize + i]).max(self.set[Ch::BlinkL as usize + i].min(1.0));
             if hold & 1 != 0 {
                 shut = 1.0;
             }
@@ -756,6 +837,8 @@ impl FaceAnim {
         let set = BROWS.map(|c| self.set[c].max(added[c])).fold(0.0, f32::max);
         let front = Ch::BrowFront as usize;
         w[front] = if self.own[front].is_empty() { 0.0 } else { ramp(game, 0.2, 0.6).max(ramp(set, 0.03, 0.25)) };
+        let blush = Ch::Blush as usize;
+        w[blush] = if self.own[blush].is_empty() { 0.0 } else { self.blush[1] };
         w.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
     }
 
@@ -891,13 +974,57 @@ mod tests {
         let instead = instead(|c| !own[c as usize].is_empty());
         FaceAnim {
             verts: Vec::new(), own, instead, reach: [0.01; N], place: Vec::new(), origin: [0.0; 3], scale: [1.0; 3], skel: 0, marks: Marks([None; 15]), t: 0.0, next_blink: 1e9, seed: 1,
-            game: [0.0; N], set: [0.0; N], free: 1.0, gaze: [0.0; 2], open: 0.0, vowel: [0.0; 2], jaw_max: 0.0, lid_max: 0.0, game_blinks: 0, last_game_blink: -100.0, frames: 0,
+            game: [0.0; N], set: [0.0; N], free: 1.0, meal: [0.0; 2], blush: [0.0; 2], pace: 0.09, gaze: [0.0; 2], open: 0.0, vowel: [0.0; 2], jaw_max: 0.0, lid_max: 0.0, game_blinks: 0, last_game_blink: -100.0, frames: 0,
         }
     }
 
     fn settled(f: &mut FaceAnim, s: &Signals, id: &str) -> Mix {
         let e = EXPRESSIONS.iter().find(|e| e.id == id).unwrap();
         (0..120).map(|_| f.weights(s, 0.016, e, 1.0, &[0.0; N], 0)).last().unwrap()
+    }
+
+    #[test]
+    fn she_half_shuts_her_eyes_to_drink_and_smiles_after_it() {
+        let mut f = face(NAMES);
+        let calm = settled(&mut f, &selfie(1), "neutral");
+        f.meal = [1.0, 0.0];
+        let sip = settled(&mut f, &selfie(1), "neutral");
+        assert!(sip[Ch::EyeSoftL as usize] > 0.5 && sip[Ch::O as usize] > 0.4 && sip[Ch::EyeSmileL as usize] < 0.05, "{sip:?}");
+        f.meal = [0.0, 1.0];
+        let good = settled(&mut f, &selfie(1), "neutral");
+        assert!(good[Ch::EyeSmileL as usize] > 0.9 && good[Ch::Smile as usize] > 0.7 && good[Ch::O as usize] < 0.05, "{good:?}");
+        f.meal = [0.0; 2];
+        assert!((0..N).all(|c| (settled(&mut f, &selfie(1), "neutral")[c] - calm[c]).abs() < 0.05));
+    }
+
+    #[test]
+    fn a_blush_comes_and_goes_under_every_face() {
+        let b = Ch::Blush as usize;
+        let mut f = face(NAMES);
+        assert!(EXPRESSIONS.iter().all(|e| settled(&mut f, &selfie(2), e.id)[b] == 0.0), "none by itself");
+        f.blush[0] = 1.0;
+        let calm = EXPRESSIONS[0].id;
+        let half_a_second: Vec<f32> = (0..31).map(|_| f.weights(&selfie(1), 0.016, &EXPRESSIONS[0], 1.0, &[0.0; N], 0)[b]).collect();
+        assert!(half_a_second[0] < 0.15 && half_a_second.is_sorted() && half_a_second[30] > 0.9, "it fades in: {half_a_second:?}");
+        for e in EXPRESSIONS {
+            assert!(settled(&mut f, &selfie(4), e.id)[b] > 0.99, "{}", e.id);
+        }
+        f.blush[0] = 7.0;
+        assert!(settled(&mut f, &selfie(1), calm)[b] <= 1.0);
+        f.blush[0] = 0.0;
+        assert!(settled(&mut f, &selfie(1), calm)[b] < 0.001, "and goes again");
+    }
+
+    #[test]
+    fn a_model_without_a_blush_shows_none_and_the_menu_has_none() {
+        let without: Vec<&str> = NAMES.iter().copied().filter(|n| *n != "blush").collect();
+        let (mut f, mut g) = (face(&without), face(&without));
+        f.blush[0] = 1.0;
+        for e in EXPRESSIONS {
+            assert_eq!(settled(&mut f, &selfie(1), e.id), settled(&mut g, &selfie(1), e.id), "nothing stands in for it: {}", e.id);
+        }
+        assert!(INSTEAD.iter().all(|(c, l)| *c != Ch::Blush && l.iter().all(|l| l.iter().all(|p| p.0 != Ch::Blush))));
+        assert!(EXPRESSIONS.iter().all(|e| e.needs.iter().chain(e.mix.iter().chain(e.one).map(|p| &p.0)).all(|c| *c != Ch::Blush)));
     }
 
     #[test]
@@ -939,7 +1066,7 @@ mod tests {
         *FACE_SHAPES.lock() = Some(shapes(&names));
         let ids: Vec<&str> = offered().iter().map(|e| e.id).collect();
         *FACE_SHAPES.lock() = None;
-        assert_eq!(ids, ["neutral", "gentle", "happy", "laughing", "wink_left", "wink_right", "talking"]);
+        assert_eq!(ids, ["neutral", "gentle", "happy", "laughing", "wink_left", "wink_right", "tipsy", "talking"]);
         assert!(offered().is_empty() && !has_shapes());
         let mut f = face(&names);
         // The blink for both eyes comes apart: each side has its own vertex.

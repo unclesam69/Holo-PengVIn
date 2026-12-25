@@ -4,6 +4,7 @@
     python3 tools/vr_holo_rig.py dress  vr2_holo.glb        private/models/HoloDress  [--skeleton JSON]
     python3 tools/vr_holo_rig.py bakery vr1_Holo_Bakery.glb private/models/HoloBakery [--skeleton JSON]
     python3 tools/vr_holo_rig.py travel vr1_Holo.glb        private/models/HoloTravel [--skeleton JSON]
+    python3 tools/vr_holo_rig.py myuri  vr2_myuri.glb       private/models/Myuri      [--skeleton JSON]
 
 Writes OUT.glb, OUT.tex (4096 x 4096 colours) and OUT.morph (the face's shapes, see `face_shapes`;
 --morph-only writes that one alone). Nothing of a game is in
@@ -25,6 +26,8 @@ What happens to the model:
   ..._end, and keep their weights. The skirt gets eight even columns of its own, numbered round the
   body, weighted by angle and length; whatever lies on it (sash, apron) moves with the same weights.
 * Under the skirt the legs are thinner than the ones the cloth keeps clear of, and end above the knee.
+* Myuri, Holo's daughter, has the same bones at 0.91 times the size: she is brought to Holo's first. The
+  ends of her sash hang on chains, and she has no skirt.
 * The apron, a picture on the skirt in the original, becomes a layer with an edge of its own; single
   sheets of cloth get an inside; a line closes the lips, as the VR game's outline did.
 """
@@ -94,8 +97,13 @@ def ears_and_tail():
     return c + [chain("pouch", "bag", "Spine3", ["Mugi_Pouch_5"], {"Mugi_Pouch_6": 0})]
 
 
+# `skirt`: she wears one (columns of its own, legs hidden under it); `sheet`: the picture that has skin, eyes,
+# mouth and fur together (None: one picture each); `hair`: its colour, `strands`: how much lighter and darker,
+# and warmer and colder, the strands in it are (coloured ones make white hair look dirty); `row`: long locks
+# that hang side by side.
 MODELS = {
     "dress": dict(
+        skirt=True, sheet="Holo_Face", body="Holo_Body", hair=(214, 117, 63.0), strands=(0.045, 0.02),
         chains=ears_and_tail()
         + [chain("hair", f"bang{t}", "Head", [f"Hair_Front_{b}_{k}" for k in (1, 2)])
            for t, b in (("L2", "Left1"), ("L1", "Left2"), ("0", "Center"), ("R1", "Right2"), ("R2", "Right1"))]
@@ -106,6 +114,8 @@ MODELS = {
         extra={"i": ("Mouth_LipSync_Small",), "smile": ("Mouth_Smile_Close",), "eye_smile": ("Eye_Close_Smile_L", "Eye_Close_Smile_R")},
     ),
     "bakery": dict(
+        # (The hair has no picture in the VR game either, one colour, 204 119 72; this is her ears' and tail's.)
+        skirt=True, sheet=None, body="Holo_Bakery", hair=(208, 119, 60.0), strands=(0.045, 0.02),
         chains=ears_and_tail()
         + [chain("hair", f"bang{t}", "Head", [f"Hair_Front_{b}_1", f"Hair_Front_{b}_3"], {f"Hair_Front_{b}_2": 0, f"Hair_Front_{b}_4": 1})
            for t, b in (("L2", "Left1"), ("L1", "Left2"), ("0", "Center"), ("R1", "Right2"), ("R2", "Right1"))]
@@ -118,8 +128,23 @@ MODELS = {
         blink=("Eye_Close_Blink_L", "Eye_Close_Blink_R"), a=("Mouth_SALSA_Large",), o=("Mouth_SALSA_Medium",),
         extra={"i": ("Mouth_SALSA_Small",), "smile": ("Mouth_Smile_Close",), "eye_smile": ("Eye_Close_Smile_L", "Eye_Close_Smile_R")},
     ),
+    "myuri": dict(
+        skirt=False, sheet="Myuri_Face", body="Myuri_Body", hair=(232, 232, 232.0), strands=(0.022, 0.002), parts=0.03, parted=True, resize=True,
+        row=[f"back{s}{i}" for s, i in (*(("R", i) for i in (1, 2, 3, 4)), *(("L", i) for i in (4, 3, 2, 1)))],
+        chains=ears_and_tail()
+        + [chain("hair", f"bang{t}", "Head", [f"Hair_Front_{b}_{k}" for k in (1, 2, 3)])
+           for t, b in (("L2", "Left1"), ("L1", "Left2"), ("0", "Center"), ("R1", "Right2"), ("R2", "Right1"))]
+        + [chain("hair", f"side{s}", "Head", [f"Hair_Side_{S}_{k}" for k in (1, 2, 3, 4)]) for S, s in SIDES]
+        + [chain("hair", f"back{s}{i}", "Head", [f"Hair_Back_{S}{i}_{k}" for k in range(1, 7)]) for S, s in SIDES for i in (1, 2, 3, 4)]
+        + [chain("pouch", f"sash{s}", "Hips", [f"Ribbon_{S}_0{k}" for k in (1, 3, 5)], {f"Ribbon_{S}_02": 0, f"Ribbon_{S}_04": 1}) for S, s in SIDES],
+        fold={"Hair_Back_Root": "Head", "Hair_Side_Root": "Head", "Hair_Front_Root": "Head",
+              "Mugi_Pouch_1": "Spine3", "Mugi_Pouch_2": "Spine3", "Mugi_Pouch_3": "Spine3", "Mugi_Pouch_4": "Spine3"},
+        blink=("Eye_Close_Blink_L", "Eye_Close_Blink_R"), a=("Mouth_LipSync_Large",), o=("Mouth_LipSync_Medium",),
+        extra={"i": ("Mouth_LipSync_Small",), "smile": ("Mouth_Smile_Close",), "eye_smile": ("Eye_Close_Smile_L", "Eye_Close_Smile_R")},
+    ),
 }
-MODELS["travel"] = MODELS["bakery"]  # the same head, hair and tail; shirt and trousers need no chains
+# The same head, hair and tail; shirt and trousers need no chains.
+MODELS["travel"] = dict(MODELS["bakery"], skirt=False, body="Holo_Body")
 
 
 def face_shapes(have):
@@ -167,14 +192,22 @@ COLUMNS, SEGMENTS = 8, 4
 
 
 class Source:
-    def __init__(self, path):
+    def __init__(self, path, resize=False):
+        """`resize`: bring her to the size of the Holo models, whatever her own and her file's unit."""
         d = open(path, "rb").read()
         n = struct.unpack_from("<I", d, 12)[0]
         self.j, self.b = json.loads(d[20 : 20 + n]), d[28 + n :]
         nodes = self.j["nodes"]
         self.up = {c: i for i, x in enumerate(nodes) for c in x.get("children", [])}
+        self.root = np.eye(4)
+        self.places()
+        if resize:
+            self.root[:3] *= SPAN / (self.at["Head"][1] - self.at["LeftFoot"][1])
+            self.places()
+
+    def places(self):
         self.done = {}
-        self.at = {x.get("name"): self.world(i)[:3, 3] for i, x in enumerate(nodes)}
+        self.at = {x.get("name"): self.world(i)[:3, 3] for i, x in enumerate(self.j["nodes"])}
 
     def acc(self, i):
         a = self.j["accessors"][i]
@@ -192,7 +225,7 @@ class Source:
             else:
                 m[:3, :3] = matrix(n.get("rotation", [0, 0, 0, 1])) * n.get("scale", [1, 1, 1])
                 m[:3, 3] = n.get("translation", [0, 0, 0])
-            self.done[i] = (self.world(self.up[i]) if i in self.up else np.eye(4)) @ m
+            self.done[i] = (self.world(self.up[i]) if i in self.up else self.root) @ m
         return self.done[i]
 
     def image(self, k):
@@ -248,6 +281,8 @@ def game_skeleton(path):
 SOLE = 0.9878
 # From the VR model's metres to the game's: ankle to head joint of both skeletons.
 SCALE = 1.161
+# The same in the VR model, from the ankle up (m).
+SPAN = 1.26947
 # How far the head goes forward with the shoulders (m); they go twice as far, her neck is upright then.
 HEAD_FORWARD = 0.030
 # How much further back long hair hangs than in the VR model (m).
@@ -303,7 +338,7 @@ class Mesh:
         if s["mesh"] == "Face":
             if of("Tooth", "Tongue") > 0.5 or "Mouth" in s["mat"]:
                 return "mouth"
-            return "face" if s["mat"].endswith("Holo_Face") else "eyes"
+            return "face" if s["mat"].endswith("_Face") else "eyes"
         for part, words in (("tail", ("Tail_",)), ("ears", ("Kemo",)), ("pouch", ("Mugi",)), ("hands", ("Hand",)), ("legs", ("Foot", "Toe", "LeftLeg", "RightLeg"))):
             if of(*words) > 0.5:
                 return part
@@ -454,9 +489,11 @@ def soft_face(m, head):
     return unit(n + (egg - n) * share[:, None]), face
 
 
-def one_head_of_hair(m, N, head):
+def one_head_of_hair(m, N, head, parts=None):
     """Turns the normals of locks part of the way to the shape all the locks make together, so the
-    hair shades as hair and not as a bundle of pipes."""
+    hair shades as hair and not as a bundle of pipes. `parts`: how far over the head's joint the back of
+    a smooth head parts into locks. The points there belong to the narrow gaps between them too and
+    would be a row of dark spots, so down to there all of the way, and the locks begin little by little."""
     v = np.flatnonzero(m.part == "hair")
     X, L = m.P[v].astype("f4"), N[v].astype("f4")
     axis = np.stack([0 * X[:, 0], np.minimum(X[:, 1], head[1] + 0.08), 0 * X[:, 0] + head[2]], 1)
@@ -480,6 +517,74 @@ def one_head_of_hair(m, N, head):
         for k in range(3):
             np.minimum.at(low, F[:, k], (N[F[:, k]] * fn).sum(1))
         amount[low < 0.05] *= 0.5
+    if parts is not None:
+        share = smooth((X[:, 1] - head[1] - parts + 0.09) / 0.07) * np.maximum(smooth((head[2] + 0.05 - X[:, 2]) / 0.04), smooth((X[:, 1] - head[1] - 0.17) / 0.02))
+        # (The inside of the hair, where no triangle faces out, keeps its own.)
+        out, e = np.full(len(m.P), -1.0), np.zeros_like(N)
+        e[v] = env
+        for k in range(3):
+            np.maximum.at(out, F[:, k], (e[F[:, k]] * fn).sum(1))
+        share[out[v] <= 0] = 0
+        N[v] = unit(N[v] + (env - N[v]) * share[:, None])
+
+
+def thicker_strands(m, radius, ring=0.0035):
+    """Single hairs that stand off, thinner than this, get this thick: a line thinner than a pixel breaks up
+    into dots. A strand is a tube of small rings; its pointed ends stay pointed."""
+    weld = places(m.P)
+    piece = components(weld[m.F], weld.max() + 1)[weld]
+    done = 0
+    for p in np.unique(piece[m.part == "hair"]):
+        v = np.flatnonzero(piece == p)
+        if len(v) > 80:
+            continue
+        at, of = np.unique(weld[v], return_inverse=True)
+        X = np.stack([m.P[v[of == i][0]] for i in range(len(at))])
+        near = np.linalg.norm(X[:, None] - X[None], axis=2) < ring
+        c = near @ X / near.sum(1, keepdims=True)
+        wide = np.linalg.norm(X - c, axis=1)
+        thin = (wide > 1e-5) & (wide < radius) & (near.sum(1) > 2)
+        X[thin] = c[thin] + (X - c)[thin] * (radius / wide[thin])[:, None]
+        m.P[v] = m.B[v] = X[of]
+        done += thin.any()
+    print(f"hair: {done} strands made thicker")
+
+
+def laces_out(m, small=60):
+    """Little sheets of cloth that show the body their front, as the slanting laces of her bodice do, are turned
+    over: the game draws fronts only."""
+    piece = components(m.F, len(m.P))
+    A, B, C = (m.P[m.F[:, k]] for k in range(3))
+    n, mid = np.cross(B - A, C - A), (A + B + C) / 3
+    out = (n * mid)[:, [0, 2]].sum(1)
+    turned = 0
+    for p in np.unique(piece[m.part == "cloth"]):
+        f = piece[m.F[:, 0]] == p
+        if f.sum() < small and np.ptp(mid[f, 0]) > 0.005 and abs(m.P[piece == p][:, 0]).max() < 0.03 and out[f].sum() < -0.5 * (np.linalg.norm(n[f], axis=1) * np.hypot(mid[f, 0], mid[f, 2])).sum():
+            m.F[f] = m.F[f][:, ::-1]
+            m.N[piece == p] *= -1
+            turned += 1
+    print(f"cloth: {turned} little sheets turned to face out")
+
+
+def join_lips(m, near=0.0005):
+    """Where the inside of the mouth is a hair's breadth off the lips' edge, it is put on it, with all its
+    movements. (Shut, upper and lower lip lie on each other: what moves alike belongs together.) A strip
+    between the two has no width then and goes."""
+    weld = places(m.P)
+    e = borders(m, m.of("face"))[:, 0]
+    e = e[np.unique(weld[e], return_index=True)[1]]
+    other = np.flatnonzero((m.part == "mouth") | (m.part == "eyes"))
+    far = lambda a: np.linalg.norm(a[other][:, None] - a[e][None], axis=2)
+    k = sum((far(d) for d in m.shapes.values()), far(m.P)).argmin(1)
+    close = np.linalg.norm(m.P[other] - m.P[e[k]], axis=1) < near
+    v, to = other[close], e[k[close]]
+    m.P[v] = m.B[v] = m.P[to]
+    for s in m.shapes.values():
+        s[v] = s[to]
+    F = places(m.P)[m.F]
+    m.keep((F[:, 0] != F[:, 1]) & (F[:, 1] != F[:, 2]) & (F[:, 2] != F[:, 0]))
+    print(f"lips: {len(v)} points of the inside put on their edge")
 
 
 def close_mouth(m, spec):
@@ -496,6 +601,7 @@ def close_mouth(m, spec):
         line.setdefault(weld[v], v)
     v = np.array(sorted(line.values(), key=lambda v: m.P[v, 0]))
     ends = [v[0], v[-1]]
+    under = m.P[[k for k in v if opened[k, 1] < 0 or k in ends]]
     v = np.array([k for k in v if opened[k, 1] > 0 or k in ends])
     back = inside & ~np.isin(weld, rim)
     m.P[back, 2] -= 0.006
@@ -504,6 +610,8 @@ def close_mouth(m, spec):
     t = np.interp(m.P[v, 0], [m.P[v[0], 0], 0, m.P[v[-1], 0]], [0.35, 1, 0.35])
     m.P[new[:k]] += [0, 0.0003, 0.0006]
     m.P[new[k:]] += np.stack([0 * t, -0.0010 * t, 0 * t + 0.0006], 1)
+    if spec.get("parted"):  # her lips don't quite meet: the line goes on down to the lower one
+        m.P[new[k:], 1] = np.minimum(m.P[new[k:], 1], np.interp(m.P[v, 0], under[:, 0], under[:, 1]) - 0.0003)
     m.N[new] = [0, 0, 1]
     m.part[new], m.col[new] = "eyes", "lip line"
     i = np.arange(k - 1)
@@ -869,7 +977,7 @@ def write_glb(path, m, names, parents, at, preview):
 ATLAS = 4096
 
 
-def colours(m, src, which):
+def colours(m, src, which, spec):
     """The atlas, and every vertex' place in it. The mod tells the eyes from the rest of the head by
     their place: 0.78 to 0.98 across and 0.5 to 0.75 down is theirs alone."""
     atlas = np.full((ATLAS, ATLAS, 3), 200, "u1")
@@ -894,10 +1002,13 @@ def colours(m, src, which):
 
     hair = m.part == "hair"
     m.keep_uv = np.zeros(len(m.P), int)
-    if which == "dress":
-        body, face = named["Holo_Body"], named["Holo_Face"]
-        m.keep_uv[hair & (m.U[:, 1] < 0.738)] = 1  # the ribbon round the braid's end
+    body, colour = named[spec["body"]], np.array(spec["hair"])
+    if spec["sheet"]:
+        face = named[spec["sheet"]]
         eye = (m.image == face) & (m.part == "eyes") & (m.U[:, 0] > 0.576) & (m.U[:, 1] < 0.51)
+
+        if which == "dress":
+            m.keep_uv[hair & (m.U[:, 1] < 0.738)] = 1  # the ribbon round the braid's end
 
         def no_painted_shadow(px):
             """The sash's shadow is painted on the skirt; the game casts its own."""
@@ -906,12 +1017,10 @@ def colours(m, src, which):
             q[(q.min(2) > 185)] = (255, 246, 236)
             return px
 
-        put(body, (0, 0, 1, 1), 0, 0, 3072, 3072, m.image == body, no_painted_shadow)
+        put(body, (0, 0, 1, 1), 0, 0, 3072, 3072, m.image == body, no_painted_shadow if which == "dress" else None)
         put(face, (0, 0, 1, 1), 0, 3072, 1024, 1024, (m.image == face) & ~eye)
         put(face, (0.578, 0, 1, 0.508), 3216, 2064, 768, 924, eye)
-        colour = np.array([214, 117, 63.0])
     else:
-        body = named["Holo_Bakery" if which == "bakery" else "Holo_Body"]
         put(body, (0, 0, 1, 1), 0, 0, 3072, 3072, m.image == body)
         put(named["Holo_Eye"], (0, 0, 1, 1), 3216, 2064, 768, 924, m.image == named["Holo_Eye"])
         put(named["Holo_Tail_Ear"], (0, 0, 1, 1), 1024, 3072, 1024, 1024, m.image == named["Holo_Tail_Ear"])
@@ -924,8 +1033,6 @@ def colours(m, src, which):
         plain(4, (150, 88, 70), (m.col == "lining") & skirt)
         plain(5, (225, 217, 205), (m.col == "lining") & ~skirt)
         plain(6, (84, 38, 33), m.col == "trousers' lining")
-        # (The hair has no picture in the VR game either, one colour, 204 119 72; this is her ears' and tail's.)
-        colour = np.array([208, 119, 60.0])
     plain(0, (118, 56, 42), m.col == "lip line")
     m.U = uv
     # First every picture with its rim drawn on outwards (smaller copies of the atlas mix neighbours).
@@ -936,12 +1043,12 @@ def colours(m, src, which):
         atlas[y - t : y - t + wide.shape[0], x - l : x - l + wide.shape[1]] = wide
     for x, y, px in blocks:
         atlas[y : y + px.shape[0], x : x + px.shape[1]] = px
-    comb(m, atlas, colour, hair)
+    comb(m, atlas, colour, hair, *spec["strands"])
     return atlas
 
 
-def comb(m, atlas, colour, hair):
-    """Hair colour with fine strands: the model has one flat orange. They run down from the crown."""
+def comb(m, atlas, colour, hair, bright, warm):
+    """Hair colour with fine strands: the model has one flat colour. They run down from the crown."""
     x0, y0, w, h = 2048, 3072, 2048, 1024
     r = np.random.default_rng(7)
     u = np.arange(w) / w
@@ -954,8 +1061,8 @@ def comb(m, atlas, colour, hair):
             sway = 0.12 * np.sin(2 * np.pi * (v * r.uniform(0.6, 2.2) + r.uniform()))
             streak += size * np.sin(2 * np.pi * (k * u[None] + r.uniform()) + sway) * (0.6 + 0.4 * np.sin(2 * np.pi * (v * r.uniform(1, 3) + r.uniform())))
     streak /= streak.std()
-    light = 1 + 0.045 * np.clip(streak, -2.2, 2.2)
-    tint = colour * light[..., None] * (1 + 0.02 * streak[..., None] * [0.3, 0.1, -1.0])
+    light = 1 + bright * np.clip(streak, -2.2, 2.2)
+    tint = colour * light[..., None] * (1 + warm * streak[..., None] * [0.3, 0.1, -1.0])
     atlas[y0 : y0 + h, x0 : x0 + w] = np.clip(tint, 0, 255)
     # Round the head by angle about its upright axis, down by height; the seam lies in front.
     keep = hair & (m.keep_uv == 0)
@@ -988,7 +1095,7 @@ def comb(m, atlas, colour, hair):
 
 def build(which, path, dst, skeleton):
     spec = MODELS[which]
-    src = Source(path)
+    src = Source(path, spec.get("resize", False))
     m = Mesh(list(src.surfaces()))
     T = game_skeleton(skeleton)
     pose = Pose(src.at, T)
@@ -1003,6 +1110,12 @@ def build(which, path, dst, skeleton):
             if (piece == p).sum() < 60:
                 m.part[piece == p] = "wire"
         m.keep(~m.of("wire"))
+    if which == "myuri":  # there too, and so are the lines under her eyes
+        dark = (m.part == "face") & (m.U[:, 1] > 0.945)
+        m.part[dark] = np.where(m.U[dark, 0] < 0.115, "eyes", "mouth")
+        join_lips(m)
+        thicker_strands(m, 0.0015)
+        laces_out(m)
     count = {p: int(m.of(p).sum()) for p in dict.fromkeys(m.part)}
     print(f"source: {len(m.P)} vertices, {len(m.F)} triangles:", ", ".join(f"{k} {v}" for k, v in count.items()))
 
@@ -1042,6 +1155,7 @@ def build(which, path, dst, skeleton):
             fold[b] = {joints[k]: 1}
         pts = np.array([go(p) for p in pts] + [go(end)])
         chains.append((joints + [joints[0][:-1] + "end"], c["parent"], off_back(pts) if c["kind"] == "hair" else pts))
+    hold_together([next(p for js, _, p in chains if js[0] == f"phys_hair_{n}_0") for n in spec.get("row", ())])
     for js, parent, pts in chains:
         up = names.index(parent)
         for j, p in zip(js, pts):
@@ -1088,6 +1202,19 @@ def build(which, path, dst, skeleton):
     finish(m, which, spec, src, names, parents, at, dst)
 
 
+def hold_together(row, most=0.085):
+    """The mod ties locks that hang side by side if their ends are near each other (9 cm, `skin_slots.rs`).
+    A lock's end only marks how far its last piece reaches: those of a row of locks that spread out move
+    towards each other until they are that near."""
+    for _ in range(300):
+        for a, b in zip(row, row[1:]):
+            d = b[-1] - a[-1]
+            far = np.linalg.norm(d)
+            if far > most:
+                a[-1] += d * (far - most) / far / 2
+                b[-1] -= d * (far - most) / far / 2
+
+
 def add_skirt(m, q, names, parents, at):
     """The skirt's columns, from its own surface; `q`: each vertex' share of the skirt. Returns where
     it begins."""
@@ -1110,7 +1237,7 @@ def add_skirt(m, q, names, parents, at):
 
 
 def finish(m, which, spec, src, names, parents, at, dst):
-    skirt = which != "travel"
+    skirt = spec["skirt"]
     if skirt:
         thin_legs(m, m.P[(m.W[:, -1] > 0.5) & (m.part == "cloth")][:, 1].min(), dict(zip(names, at)))
     m.B = m.P.copy()
@@ -1125,7 +1252,7 @@ def finish(m, which, spec, src, names, parents, at, dst):
     share[face] = np.clip(1 - lids[face] / 0.003, 0, 1)
     # (Eyes and lashes are flat. The apron model has far more hair; with finer hands as well one outfit
     # part would near its limit.)
-    subdivide(m, ~m.of("mouth", "eyes", *(["hands"] if which != "dress" else [])), N, share)
+    subdivide(m, ~m.of("mouth", "eyes", *([] if spec["sheet"] else ["hands"])), N, share)
 
     q = m.W[:, -1].copy()
     m.W = m.W[:, :-1]
@@ -1136,9 +1263,9 @@ def finish(m, which, spec, src, names, parents, at, dst):
     soft, face = soft_face(m, m.crown)
     k = 0.9 + 0.1 * np.clip(moved(m, spec["a"]) / 0.002, 0, 1)[:, None]
     N[face] = unit(N * (1 - k) + soft * k)[face]
-    one_head_of_hair(m, N, m.crown)
+    one_head_of_hair(m, N, m.crown, spec.get("parts"))
     m.N = N
-    if which != "dress":
+    if not spec["sheet"]:
         # The skirt, and sleeves, trousers and shirt near their edges, are single sheets.
         open_ = np.zeros(len(m.P), bool)
         open_[borders(m, m.of("cloth"))] = True
@@ -1157,7 +1284,7 @@ def finish(m, which, spec, src, names, parents, at, dst):
             sheet &= ~mostly(light < 90)
             m.col[cloth & mostly(light < 140)] = "trousers"
         lining(m, m.of("cloth") & sheet[m.F].all(1) & ~(m.col == "under")[m.F].any(1) & ~(m.col == "edge")[m.F].any(1), 0.004)
-    atlas = colours(m, src, which)
+    atlas = colours(m, src, which, spec)
 
     flat = np.linalg.norm(m.N, axis=1) < 0.5  # only used by triangles without any area
     m.N[flat] = [0, 0, 1]

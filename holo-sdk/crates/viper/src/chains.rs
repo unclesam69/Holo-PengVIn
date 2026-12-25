@@ -96,6 +96,36 @@ pub struct Frame<'a> {
     pub down: V3,
     /// The vehicle's shape, and what takes a place in object space to its axes.
     pub seat: Option<(&'a Field, Rigid)>,
+    pub feel: Feel,
+}
+
+/// What the world does to her: her ears and her tail show it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Feel {
+    /// Where each ear (her left one first) listens to, in object space from the head.
+    pub heard: [Option<V3>; 2],
+    /// 0 .. 1: ears laid flat, the tail's fur on end, everything soaked.
+    pub flat: f32,
+    pub puff: f32,
+    pub wet: f32,
+    /// 0 .. 1: a few beers. The tail swings wide and late, one ear hangs.
+    pub tipsy: f32,
+    /// She has the ground under her (not water, a ladder or air): her tail doesn't go through it.
+    pub grounded: bool,
+    /// She is in a vehicle, not astride it: which way, level, the middle of it is (nothing: right there).
+    pub aboard: Option<V3>,
+    /// 0 .. 1: sitting on the ground she takes her tail over her lap, to comb it (`sitting`).
+    pub groom: f32,
+}
+
+impl Feel {
+    /// How thick the tail is here (0 root .. 1 tip), 1 as it is made. Water takes a brush's air out of it, most
+    /// towards the tip.
+    pub fn girth(&self, along: f32) -> f32 {
+        let past = smooth(along / 0.22);
+        let puffed = 1.0 + PUFFED * self.puff.clamp(0.0, 1.0) * past * (1.0 - 0.35 * smooth((along - 0.6) / 0.4));
+        puffed * (1.0 - SOAKED * self.wet.clamp(0.0, 1.0) * past * (0.75 + 0.25 * along))
+    }
 }
 
 /// How far any place is from a solid thing, on a grid: made from where it is solid.
@@ -328,11 +358,15 @@ struct Lap {
     /// Level, outward, per leg.
     side: [V3; 2],
     down: V3,
+    /// 0 .. 1: on a seat, not astride: nothing hangs down beside what she sits on.
+    tucked: f32,
 }
 
 /// How far the cloth lies from the middle of a thigh, and how far past the knee it goes before it falls, m.
 const LAP_AIR: f32 = 0.135;
 const PAST: f32 = 0.05;
+/// The same on a seat, where there is less room.
+const SEAT_AIR: f32 = 0.115;
 
 impl Lap {
     fn new(f: &Frame, b: &Body) -> Option<Lap> {
@@ -351,7 +385,7 @@ impl Lap {
         }
         let right = sub(hip[1], hip[0]);
         let right = unit(sub(right, mul(b.down, dot(right, b.down))), [1.0, 0.0, 0.0]);
-        Some(Lap { hip, knee, foot, ahead: cross(right, b.down), side: [mul(right, -1.0), right], down: b.down })
+        Some(Lap { hip, knee, foot, ahead: cross(right, b.down), side: [mul(right, -1.0), right], down: b.down, tucked: 0.0 })
     }
 
     /// The line a column that hangs from `root` at the side `out` of her follows. In front it goes over
@@ -405,7 +439,54 @@ impl Lap {
             add(edge, add(mul(fall, 0.10), mul(thigh, 0.035))),
             add(edge, add(mul(fall, 1.0), mul(thigh, 0.035))),
         ];
-        core::array::from_fn(|k| blend(front[k], behind[k], sat))
+        let astride: [V3; 6] = core::array::from_fn(|k| blend(front[k], behind[k], sat));
+        if self.tucked <= 0.0 {
+            return astride;
+        }
+        // On a seat nothing hangs down beside or behind her: it lies on that, by her thighs, and falls before the knees.
+        let (u, edge) = self.cushion();
+        let mid = mul(add(self.hip[0], self.hip[1]), 0.5);
+        let half = dot(sub(self.hip[i], mid), self.side[i]).abs();
+        // (A leg she puts out of the door takes it along.)
+        let out_by = own * (dot(sub(self.knee[i], self.hip[i]), self.side[i]) - 0.16).max(0.0);
+        let at = |x: f32, y: f32| add(add(mid, mul(self.side[i], x + out_by * (y / l).clamp(0.0, 1.0))), add(mul(self.down, 0.088), mul(u, y)));
+        let drop = unit(add(mul(self.ahead, dot(shin, self.ahead).max(0.25)), mul(self.down, dot(shin, self.down).max(0.35))), self.down);
+        let w = own * (half + 0.145);
+        let q = add(add(mid, mul(self.side[i], 0.85 * w)), add(mul(self.down, 0.085), mul(self.ahead, 0.03 - 0.09 * own)));
+        let last = at(w, edge + 0.03);
+        let behind = [root, blend(root, q, 0.5), q, at(w, 0.08), last, add(last, drop)];
+        let w = half + 0.135;
+        let last = at(w, edge + 0.03);
+        let aside = [
+            root,
+            add(add(hip, mul(self.side[i], 0.125)), mul(thigh, 0.06)),
+            sub(at(w, 0.17), mul(self.down, 0.035)),
+            at(w, 0.72 * edge),
+            last,
+            add(last, drop),
+        ];
+        let far = l + PAST;
+        let edge = on(far, SEAT_AIR);
+        let over = [
+            root,
+            on(start + 0.35 * (far - start), SEAT_AIR),
+            on(start + 0.7 * (far - start), SEAT_AIR),
+            edge,
+            add(edge, add(mul(drop, 0.10), mul(thigh, 0.035))),
+            add(edge, add(drop, mul(thigh, 0.035))),
+        ];
+        let by = smooth((0.45 - c) / 0.35);
+        core::array::from_fn(|k| blend(astride[k], blend(blend(over[k], aside[k], by), behind[k], sat), self.tucked))
+    }
+
+    /// The top of what she sits on: which way it runs under her thighs, and how far to its edge, just before the lower knee.
+    fn cushion(&self) -> (V3, f32) {
+        let mid = mul(add(self.hip[0], self.hip[1]), 0.5);
+        // (Not one knee or the other: they change places while she gets in and out, and its edge would leap.)
+        let of = |k: usize, v: V3| dot(sub(self.knee[k], mid), v);
+        let run = soft_max(of(0, self.ahead), of(1, self.ahead), 0.05).max(0.15);
+        let fall = soft_max(of(0, self.down), of(1, self.down), 0.05) + UNDER_KNEE - UNDER_HIP;
+        (unit(add(self.ahead, mul(self.down, (fall / run).clamp(-0.4, 0.4))), self.ahead), run - SHORT)
     }
 
     /// The point `s` metres down a line, past its end straight on.
@@ -428,7 +509,7 @@ impl Lap {
         let on = unit(add(sub(goal, here), mul(run, 0.4)), unit(run, self.down));
         // Right behind her all of it is under her, folded. The angle: 0 ahead, a quarter turn down, half a
         // turn back.
-        let under = smooth((-dot(out, self.ahead) - 0.8) / 0.15);
+        let under = smooth((-dot(out, self.ahead) - 0.8) / 0.15) * (1.0 - self.tucked);
         if under <= 0.0 {
             return on;
         }
@@ -439,6 +520,105 @@ impl Lap {
         let angle = 0.2 + 2.7 * ease(0.45, 0.8);
         let folded = add(mul(self.ahead, cos(angle)), mul(self.down, sin(angle)));
         unit(blend(on, unit(blend(first, folded, ease(0.15, 0.4)), self.down), under), on)
+    }
+}
+
+/// What she sits on in a vehicle, as her own pose has it: everything under her thighs, as far as just before her
+/// knees. (The floor is under her feet: `Body::floor`.)
+#[derive(Clone, Copy)]
+struct Seat {
+    hips: V3,
+    ahead: V3,
+    down: V3,
+    /// How much its top falls on the way ahead (behind her it is level), and where it ends.
+    fall: f32,
+    edge: f32,
+    /// How far down it still is, m: it comes up under her while she sits down.
+    sunk: f32,
+}
+
+/// From the joint down to the underside of a hip and of a knee, and how far before the knee a seat ends, m.
+const UNDER_HIP: f32 = 0.115;
+const UNDER_KNEE: f32 = 0.09;
+const SHORT: f32 = 0.05;
+/// Deeper in a seat than this something is not pushed out but let through, m: it was there when she sat down.
+const LET_THROUGH: f32 = 0.10;
+
+impl Seat {
+    fn new(l: &Lap, seated: f32) -> Seat {
+        let (u, edge) = l.cushion();
+        Seat { hips: mul(add(l.hip[0], l.hip[1]), 0.5), ahead: l.ahead, down: l.down, fall: dot(u, l.down) / dot(u, l.ahead).max(0.1), edge, sunk: SUNK * (1.0 - smooth(seated)) }
+    }
+
+    /// How far `p` is from it (negative: inside) and which way is out: up, or ahead of its edge.
+    fn at(&self, p: V3) -> Option<(f32, V3)> {
+        let d = sub(p, self.hips);
+        let s = dot(d, self.ahead);
+        let over = UNDER_HIP + self.sunk + self.fall * s.clamp(0.0, self.edge) - dot(d, self.down);
+        let (past, up) = (s - self.edge, mul(self.down, -1.0));
+        if over < -LET_THROUGH && past < 0.0 {
+            return None;
+        }
+        Some(if over > 0.0 && past > 0.0 {
+            let l = sqrt(over * over + past * past).max(1.0e-5);
+            (l, mul(add(mul(up, over), mul(self.ahead, past)), 1.0 / l))
+        } else if over > past {
+            (over, up)
+        } else {
+            (past, self.ahead)
+        })
+    }
+}
+
+/// Her skirt when she lies on the ground: closed round her legs like a blanket, not a bell on its side.
+struct Fallen {
+    /// Middle of her hips, knees and feet, and half the way from the one to the other.
+    line: [V3; 3],
+    wide: [f32; 3],
+    /// Across her, to her right.
+    side: V3,
+    /// 0 upright .. 1 lying.
+    much: f32,
+}
+
+/// How far the cloth lies from the middle of a leg, m, and how much of that is left at the hem.
+const WRAP: f32 = 0.088;
+const HEM: f32 = 0.75;
+
+impl Fallen {
+    fn new(f: &Frame, b: &Body, much: f32) -> Option<Fallen> {
+        let l = Lap::new(f, b)?;
+        let mid = |p: [V3; 2]| mul(add(p[0], p[1]), 0.5);
+        let half = |p: [V3; 2]| (0.5 * length(sub(p[1], p[0]))).min(0.24);
+        let (hip, knee, foot) = (mid(l.hip), mid(l.knee), mid(l.foot));
+        let thigh = unit(sub(knee, hip), DOWN);
+        // Shins folded under or kicked up: the cloth goes only half the way with them.
+        let shin = unit(add(unit(sub(foot, knee), thigh), thigh), thigh);
+        let side = unit(sub(l.hip[1], l.hip[0]), [1.0, 0.0, 0.0]);
+        let end = add(knee, mul(shin, length(sub(foot, knee)).max(0.2)));
+        Some(Fallen { line: [hip, knee, end], wide: [half(l.hip), half(l.knee), half(l.foot)], side, much })
+    }
+
+    /// Where a column that starts at the side `out` of her is, `s` metres down.
+    fn at(&self, out: V3, s: f32) -> V3 {
+        let first = length(sub(self.line[1], self.line[0])).max(0.05);
+        let second = length(sub(self.line[2], self.line[1])).max(0.05);
+        let (k, u) = if s < first { (0, s / first) } else { (1, ((s - first) / second).min(1.6)) };
+        let along = unit(sub(self.line[k + 1], self.line[k]), DOWN);
+        let on = add(self.line[k], mul(sub(self.line[k + 1], self.line[k]), u));
+        let side = unit(sub(self.side, mul(along, dot(self.side, along))), self.side);
+        let front = cross(along, side);
+        // (Round her as it is sewn on: `out` seen across and before her.)
+        let (x, y) = (dot(out, side), dot(out, front));
+        let l = sqrt(x * x + y * y).max(1.0e-3);
+        let wide = self.wide[k] + (self.wide[k + 1] - self.wide[k]) * u.min(1.0);
+        let r = WRAP * (1.0 - (1.0 - HEM) * smooth(s / 0.6));
+        add(on, add(mul(side, x / l * (wide + r)), mul(front, y / l * r)))
+    }
+
+    fn way(&self, out: V3, here: V3, (from, to): (f32, f32)) -> V3 {
+        let goal = self.at(out, to);
+        unit(add(sub(goal, here), mul(sub(goal, self.at(out, from)), 0.4)), DOWN)
     }
 }
 
@@ -523,14 +703,56 @@ const PRESS: f32 = 0.55;
 const FRICTION: f32 = 0.5;
 /// Largest bend of its own movements at a joint, degrees.
 const TAIL_BEND: f32 = 27.0;
+/// Fur on end is this much thicker, wet fur this much thinner.
+const PUFFED: f32 = 0.62;
+const SOAKED: f32 = 0.50;
+/// An ear: which way it is open at rest (degrees outward from ahead), how far it turns in and out, how far
+/// back and out it lies when flat, and how long it takes, s.
+const EAR_OPEN: f32 = 18.0;
+const EAR_IN: f32 = 24.0;
+const EAR_OUT: f32 = 78.0;
+const EAR_BACK: f32 = 56.0;
+const EAR_DOWN: f32 = 50.0;
+const EAR_TIME: f32 = 0.075;
+/// How long a tail waits for the shape of what she sits on, s.
+const UNKNOWN: f32 = 4.0;
+/// How far from the middle of her a tail lies that is curled round her, m (a long one further out), and how far
+/// round it goes at most, radians.
+const NEST: f32 = 0.33;
+const ROUND_HER: f32 = 2.4;
+/// Its way when she sits in a vehicle, after her waist: out to the side, the share of the way to her knees, above that, m, and
+/// how much of the tip that is. (No joint of a metre of tail bends more than 33 degrees there, and it keeps clear of the skirt.)
+const ON_HER_LAP: [(f32, f32, f32, f32); 7] = [
+    (0.185, 0.12, 0.170, 0.0), (0.212, 0.375, 0.205, 0.0), (0.200, 0.68, 0.205, 0.0), (0.125, 0.97, 0.195, 0.0),
+    (-0.02, 1.19, 0.165, 0.3), (-0.135, 1.23, 0.125, 0.8), (-0.215, 1.20, 0.07, 1.0),
+];
+/// Its way over her crossed legs when she combs it: out to the side it comes round, ahead, and above the middle between her hips, m. It
+/// is as narrow as a metre of tail goes round without a joint over 32 degrees; the last half metre lies on her legs.
+const OVER_HER_LAP: [V3; 8] = [
+    [0.105, -0.108, 0.078], [0.234, -0.096, 0.125], [0.320, -0.020, 0.150], [0.365, 0.105, 0.160],
+    [0.345, 0.265, 0.150], [0.245, 0.400, 0.120], [0.130, 0.448, 0.100], [0.018, 0.450, 0.090],
+];
+/// How far its middle lies at least from the middle of a leg under it, m, and over her skirt (and this much of its thickness more).
+/// And how long it takes to get there and back (about four times this), s.
+const ON_LEGS: f32 = 0.115;
+const ON_SKIRT: (f32, f32) = (0.010, 0.30);
+const TAKES: f32 = 0.45;
+/// How far down seat and floor still are when she begins to sit down, m.
+const SUNK: f32 = 0.40;
+/// How long the skirt takes to follow her legs on to a seat, and to be round them again when she gets up, s.
+const SETTLES: f32 = 0.20;
+const RISES: f32 = 0.07;
+/// How fast she moves it there at most, m/s.
+const CALM: f32 = 1.8;
 /// Step length, s.
 const H: f32 = 1.0 / 120.0;
 /// The longest hitch that is played through; the rest of a longer one is skipped.
 const LONGEST: f32 = 0.30;
 /// How strongly the drawn curve is held to the simulated points (1 = aimed straight at them).
 const CATCH: f32 = 0.6;
-/// Easing back after a reset, s.
+/// Easing back after a reset, s; a tail's way to its place on a seat, and back.
 const EASE: f32 = 0.30;
+const EASE_SEAT: f32 = 0.50;
 /// Softness of a contact, m: the push builds up over this distance on both sides of the surface.
 /// Thick chains (a tail) are fur: they give by `FUR` of their radius.
 const BAND: f32 = 0.012;
@@ -583,6 +805,10 @@ struct Body {
     /// Down, and what takes a place in this frame to the vehicle's axes.
     down: V3,
     seat: Option<Rigid>,
+    /// What she sits on, in a vehicle.
+    cushion: Option<Seat>,
+    /// On foot or in a vehicle: how far down the ground is, along `down` (below the lowest part of her).
+    floor: Option<f32>,
     /// Unsmoothed turn rate over the last frame and this one: an angle carries no clock noise.
     rate0: f32,
     rate: f32,
@@ -655,8 +881,32 @@ struct Chain {
     given: Vec<V3>,
     /// False until the first pose: `open` has nothing to ease from.
     opened: bool,
-    /// Astride a vehicle: cloth lies on her lap, a tail is a rope.
+    /// Astride a vehicle: cloth lies on her lap, a tail is a rope, as soon as it may fall.
     riding: bool,
+    falls: bool,
+    /// How much she lies or sits on the ground: cloth lies on it, a tail is a rope there too.
+    lies: f32,
+    /// How much a tail lies curled round her, and where it would like to be then.
+    curls: f32,
+    nest: Vec<V3>,
+    /// How much it has come to lie over her lap, 0 .. 1.
+    laid: f32,
+    /// Which side it lies on: the one it was on.
+    lays: usize,
+    root: V3,
+    astride: bool,
+    /// How long what was drawn last takes to fade out.
+    ease: f32,
+    /// On a seat in a vehicle: no wind there, and what the vehicle does is felt less.
+    indoors: f32,
+    /// Its pieces' own ways last frame, seen from her hips, and for how long it has been at one recorded passage (0 .. 1).
+    ways: Vec<V3>,
+    steady: f32,
+    /// It goes over from her one side to the other.
+    swaps: bool,
+    /// How much of her legs the cloth still feels: all of it, but for what lies beside and behind her once she sits.
+    legs: f32,
+    tipsy: f32,
     /// A tail while she gets on or off.
     mounting: bool,
     /// Cloth she sits on: it is under her, nothing pushes it about.
@@ -667,6 +917,10 @@ struct Chain {
     flick_in: f32,
     flick: f32,
     flick_size: f32,
+    /// An ear: how far it is turned outward and laid back, radians and a share, and how fast that changes.
+    ear: [(f32, f32); 2],
+    /// The thickness it is made with.
+    made: Vec<f32>,
     out: Vec<Rigid>,
     live: bool,
 }
@@ -685,6 +939,31 @@ pub struct Solver {
     phase: [f32; 7],
     tails: Option<Tails>,
     wag: Wag,
+    feel: Feel,
+    /// Seconds astride something whose shape isn't known yet.
+    waits: f32,
+    /// 0 .. 1: knocked down or dead.
+    limp: f32,
+    /// 0 .. 1: sitting on the ground; near it with her knees up, on the way down and up (then the skirt lies on her
+    /// lap as it does astride something, or it would slide back over them).
+    rests: f32,
+    squats: f32,
+    /// 0 .. 1: her tail over her lap, to be combed, and how fast that changes.
+    laps: (f32, f32),
+    /// On a seat in a vehicle, and how much of that shows, 0 .. 1.
+    sits: bool,
+    seated: f32,
+    /// Whether both thighs were really level since, how long they weren't raised, and how long ago she got up, s.
+    deep: bool,
+    stood: f32,
+    rose: f32,
+    settles: f32,
+    /// How upright her thighs were, how fast they get so (1/s), and whether she is getting up.
+    hung: f32,
+    lifts: f32,
+    rises: bool,
+    /// Seconds since she left one.
+    ashore: f32,
 }
 
 impl Solver {
@@ -706,7 +985,7 @@ impl Solver {
                 let origin = mul(roots.iter().fold([0.0; 3], |a, b| add(a, *b)), 1.0 / roots.len().max(1) as f32);
                 bodies.push(Body {
                     anchor: def.anchor, origin, live: false, q: ONE, at: [0.0; 3], heading: 0.0, vel: [0.0; 3], acc: [0.0; 3],
-                    turn: 0.0, turn_acc: 0.0, down: DOWN, seat: None, rate0: 0.0, rate: 0.0, caps: Vec::new(), caps0: Vec::new(), legs: Vec::new(), odd: 0, lost: 0,
+                    turn: 0.0, turn_acc: 0.0, down: DOWN, seat: None, cushion: None, floor: None, rate0: 0.0, rate: 0.0, caps: Vec::new(), caps0: Vec::new(), legs: Vec::new(), odd: 0, lost: 0,
                 });
                 bodies.len() - 1
             });
@@ -724,7 +1003,16 @@ impl Solver {
             }
         }
         let params = [Kind::Hair, Kind::Tail, Kind::Ear, Kind::Cloth, Kind::Pouch].map(Params::of);
-        Solver { chains: made, bodies, links, params, anchors: Vec::new(), accum: 0.0, calm: 0.0, ride: 0.0, phase: [0.3, 1.9, 4.1, 5.2, 2.7, 0.9, 3.6], tails: None, wag: Wag { now: (0, 0.0), from: (0, 0.0), turn: 1.0, mood: Mood::Usual, stay: 0.0, burst: 20.0, glad: 0.0, weight: 0.0, seed: 0x2F6E_2B1D } }
+        Solver { chains: made, bodies, links, params, anchors: Vec::new(), accum: 0.0, calm: 0.0, ride: 0.0, phase: [0.3, 1.9, 4.1, 5.2, 2.7, 0.9, 3.6], tails: None, wag: Wag { now: (0, 0.0), from: (0, 0.0), turn: 1.0, mood: Mood::Usual, stay: 0.0, burst: 20.0, glad: 0.0, weight: 0.0, seed: 0x2F6E_2B1D }, feel: Feel::default(), waits: 0.0, limp: 0.0, rests: 0.0, squats: 0.0, laps: (0.0, 0.0), sits: false, seated: 0.0, deep: false, stood: 0.0, rose: 10.0, settles: 0.0, hung: 1.0, lifts: 0.0, rises: false, ashore: 10.0 }
+    }
+
+    /// A tail piece's thickness now: a place on its middle line and the line's direction, both in bind space,
+    /// and how many times as thick it is (`None`: as it is made).
+    pub fn girth(&self, chain: usize, segment: usize) -> Option<(V3, V3, f32)> {
+        let c = self.chains.get(chain).filter(|c| c.def.kind == Kind::Tail)?;
+        let (a, b) = (*c.def.points.get(segment)?, *c.def.points.get(segment + 1)?);
+        let k = self.feel.girth(0.5 * (c.along[segment] + c.along[segment + 1]));
+        ((k - 1.0).abs() > 1.0e-3).then(|| (a, unit(sub(b, a), DOWN), k))
     }
 
     /// Gives its tail movements of its own (`None`: only a slow wave).
@@ -753,6 +1041,20 @@ impl Solver {
         self.chains.get(chain).and_then(|c| c.out.get(segment)).copied().unwrap_or(Rigid::IDENTITY)
     }
 
+    /// A tail as it is drawn, in object space: its middle line and how thick it is there. And how much she sits on the
+    /// ground, and how much it lies over her lap, 0 .. 1.
+    pub fn tail(&self) -> Option<(Vec<V3>, &[f32], f32, f32)> {
+        let i = self.chains.iter().position(|c| c.def.kind == Kind::Tail)?;
+        let c = &self.chains[i];
+        let a = (*self.anchors.get(c.def.anchor)?)?;
+        let n = c.def.points.len();
+        let line: Vec<V3> = (0..n).map(|k| {
+            let d = self.delta(i, k.min(n.checked_sub(2)?));
+            Some(add(rotate(d.q, add(rotate(a.q, c.def.points[k]), a.t)), d.t))
+        }).collect::<Option<_>>()?;
+        (c.live && line.iter().flatten().all(|x| x.is_finite())).then_some((line, &c.rad, self.rests, if self.laps.0 > 0.0 { c.laid } else { 0.0 }))
+    }
+
     pub fn step(&mut self, f: &Frame) {
         let sane = |v: &[f32]| v.iter().all(|x| x.is_finite() && x.abs() < 1.0e6);
         // A missing chest keeps its last value; chains whose own anchor is missing pause below.
@@ -777,6 +1079,61 @@ impl Solver {
         if !self.ride.is_finite() || self.ride < 1.0e-3 {
             self.ride = 0.0;
         }
+        // On a seat: in a vehicle, her thighs level against her own axes, which lean with it. The game may say that she has left it while
+        // she still sits there. The skirt goes with her legs, on the way down and up; the rest is told apart with a gap, or somebody who
+        // stands in a boat with bent knees would be both in turn.
+        let aboard = f.feel.aboard.is_some() && f.ride < 0.5;
+        self.ashore = if aboard { 0.0 } else { (self.ashore + dt).min(10.0) };
+        let there = aboard || self.ashore < 3.0 && self.seated > 0.0 && f.ride < 0.5 && f.mood != Mood::Limp;
+        let hangs = f.thighs.filter(|_| there).map(|t| t.iter().map(|l| 0.5 * dot(unit(sub(l.1, l.0), DOWN), DOWN)).sum::<f32>()).filter(|h| h.is_finite());
+        let sat = self.sits;
+        // Climbing up a step one thigh is level, or both for a moment, and she stands again before she sits down: both have to be
+        // raised, a moment upright before she really sat doesn't count, and once she got up she isn't sitting down again at once.
+        let hang = |l: &(V3, V3)| dot(unit(sub(l.1, l.0), DOWN), DOWN);
+        let most = f.thighs.map_or(1.0, |t| hang(&t[0]).max(hang(&t[1])));
+        self.stood = if hangs.is_some_and(|h| h < 0.82) { 0.0 } else { (self.stood + dt).min(10.0) };
+        self.rose = (self.rose + dt).min(10.0);
+        self.sits = hangs.is_some_and(|h| if sat { h < 0.82 || !self.deep && self.stood < 0.4 } else { aboard && self.rose > 2.0 && h < 0.62 && most < 0.80 });
+        if sat && !self.sits && self.deep {
+            self.rose = 0.0;
+        }
+        self.deep = self.sits && (self.deep || most < 0.40);
+        if self.sits != sat {
+            // The way round her is long for a tail: it is where it belongs at once, and what is drawn follows.
+            for c in self.chains.iter_mut().filter(|c| c.def.kind == Kind::Tail || c.def.kind == Kind::Cloth && !c.live) {
+                if c.live {
+                    c.settle();
+                    c.ease = EASE_SEAT;
+                } else {
+                    // (Nothing was drawn yet: she sat there already.)
+                    c.ease = 1.0e-4;
+                }
+            }
+        }
+        // Getting up, the skirt has to hang round her again before her legs are straight: it goes ahead of them.
+        let (was, h) = (self.hung, hangs.unwrap_or(1.0));
+        self.hung = h;
+        if dt > 0.0 && hangs.is_some() {
+            self.lifts += ((h - was) / dt - self.lifts) * (1.0 - exp(-dt / 0.05));
+        }
+        if !self.lifts.is_finite() || hangs.is_none() {
+            self.lifts = 0.0;
+        }
+        self.rises = hangs.is_none() || h > 0.10 && if self.rises { self.lifts > -0.5 && (h > 0.45 || self.lifts > 0.1) } else { self.lifts > 0.8 };
+        let level = if hangs.is_none() { 0.0 } else if self.rises { smooth((0.55 - h) / 0.45) } else { smooth((0.92 - h) / 0.52) };
+        // (Legs are quick, half a metre of cloth isn't.)
+        (self.seated, self.settles) = if self.bodies.iter().all(|b| !b.live) { (level, 0.0) } else { glide(self.seated, self.settles, level, if self.rises { RISES } else { SETTLES }, dt) };
+        if !(self.seated > 1.0e-3) || !self.settles.is_finite() {
+            (self.seated, self.settles) = (0.0, if level > 0.0 && self.settles.is_finite() { self.settles.max(0.0) } else { 0.0 });
+        }
+        self.seated = self.seated.min(1.0);
+        // (Fur rises at once and lies down slowly, and water runs off it: the mod says how much of it there is.)
+        for (now, want) in [(&mut self.feel.flat, f.feel.flat), (&mut self.feel.puff, f.feel.puff), (&mut self.feel.wet, f.feel.wet)] {
+            let want = if want.is_finite() { want.clamp(0.0, 1.0) } else { 0.0 };
+            *now += (want - *now) * (1.0 - exp(-dt / if want > *now { 0.10 } else { 0.35 }));
+        }
+        self.feel.heard = f.feel.heard;
+        self.feel.tipsy = if f.feel.tipsy.is_finite() { f.feel.tipsy.clamp(0.0, 1.0) } else { 0.0 };
         for (p, hz) in self.phase.iter_mut().zip(IDLE_HZ) {
             *p += hz * dt * TAU;
             if *p > TAU {
@@ -787,7 +1144,7 @@ impl Solver {
             match usable(b.anchor) {
                 Some(a) => {
                     b.lost = 0;
-                    b.follow(f, Rigid { q: normal4(a.q), t: a.t }, moved, yaw, dt, real);
+                    b.follow(f, Rigid { q: normal4(a.q), t: a.t }, moved, yaw, dt, real, self.seated);
                 }
                 None => {
                     // For a moment the last answer is near enough; later it would tear the joints.
@@ -803,24 +1160,98 @@ impl Solver {
                 }
             }
         }
+        let seated = self.seated * (1.0 - self.ride);
+        for b in &mut self.bodies {
+            // (Not once she gets up: it would turn over with her thighs, and all behind her be inside it.)
+            b.cushion = if self.sits && b.lost == 0 { Lap::new(f, b).map(|l| Seat::new(&l, seated)) } else { None };
+        }
         let bodies = &self.bodies;
         if let Some(t) = &self.tails {
             self.wag.step(t, f.mood, dt);
             // Running, it streams; sitting down there is no room for it.
             let speed = self.chains.iter().find(|c| c.def.kind == Kind::Tail).map_or(0.0, |c| length(bodies[c.body].vel));
             let run = speed * speed / (speed * speed + 9.0);
-            let want = if f.mood == Mood::Limp { 0.0 } else { (1.0 - 0.75 * run) * (1.0 - self.calm) };
+            // (A soaked one is heavy.)
+            let want = if f.mood == Mood::Limp { 0.0 } else { (1.0 - 0.75 * run) * (1.0 - self.calm) * (1.0 - 0.45 * self.feel.wet) };
             self.wag.weight += (want - self.wag.weight) * (1.0 - exp(-dt / 0.3));
             if !self.wag.weight.is_finite() {
                 self.wag.weight = 0.0;
             }
         }
         let own = self.tails.as_ref().map(|t| (t, &self.wag));
-        let ride = self.ride;
+        let (ride, feel) = (self.ride, self.feel);
+        // Before the vehicle's shape is known the tail stays up: let fall, it would drop into the thing.
+        self.waits = if ride < 0.5 { 0.0 } else if f.seat.is_some() { UNKNOWN } else { self.waits + dt };
+        let falls = self.waits >= UNKNOWN;
+        self.limp += (if f.mood == Mood::Limp { 1.0 } else { 0.0 } - self.limp) * (1.0 - exp(-dt / 0.18));
+        if !(self.limp > 1.0e-3) {
+            self.limp = 0.0;
+        }
+        let limp = self.limp * (1.0 - ride) * (1.0 - seated);
+        // Her tail's root this near the ground: she sits on it. (Kneeling it is twice as high.)
+        let low = self.chains.iter().find(|c| c.def.kind == Kind::Tail && bodies[c.body].lost == 0).and_then(|c| {
+            let b = &bodies[c.body];
+            // (Not face down: crawling is not sitting. In the rest pose she faces -y.)
+            let prone = dot(rotate(b.q, [0.0, -1.0, 0.0]), f.down);
+            let (high, up) = (b.floor.filter(|_| c.live)? - dot(c.pose[0], b.down), 1.0 - smooth((prone - 0.45) / 0.3));
+            Some((smooth((0.40 - high) / 0.12) * up, smooth((0.54 - high) / 0.14) * up))
+        });
+        // (Not in a vehicle, nor just out of one, with the thighs still raised.)
+        let (low, squats) = if f.mood == Mood::Limp || self.ashore < 0.5 || self.sits { (0.0, 0.0) } else { low.map_or((0.0, 0.0), |l| (l.0 * (1.0 - ride), l.1 * (1.0 - ride))) };
+        let knees = f.thighs.map_or(0.0, |t| t.iter().map(|l| dot(sub(l.0, l.1), f.down)).fold(0.0, f32::max));
+        let squats = if knees.is_finite() { squats * smooth((knees - 0.12) / 0.12) } else { 0.0 };
+        self.squats += (squats - self.squats) * (1.0 - exp(-dt / 0.1));
+        if !(self.squats > 1.0e-3) {
+            self.squats = 0.0;
+        }
+        self.rests += (low - self.rests) * (1.0 - exp(-dt / if low > self.rests { 0.6 } else { 0.25 }));
+        if !(self.rests > 1.0e-3) {
+            self.rests = 0.0;
+        }
+        let rests = self.rests;
+        // (Only once she sits, and no longer.)
+        let groom = if f.feel.groom.is_finite() { f.feel.groom.clamp(0.0, 1.0) * smooth((rests - 0.80) / 0.15) } else { 0.0 };
+        self.laps = glide(self.laps.0, self.laps.1, groom, TAKES, dt);
+        if !(self.laps.0 > 1.0e-3 && self.laps.1.is_finite()) {
+            self.laps = (0.0, if groom > 0.0 && self.laps.1.is_finite() { self.laps.1.max(0.0) } else { 0.0 });
+        }
+        let laps = self.laps.0.min(1.0);
+        let on = self.chains.iter().find(|c| c.def.kind == Kind::Tail).map(|c| c.body);
+        let skirt: Vec<V3> = self.chains.iter().filter(|c| laps > 0.0 && c.def.kind == Kind::Cloth && Some(c.body) == on && c.live).flat_map(|c| c.x.iter().skip(1).copied()).collect();
         for c in self.chains.iter_mut().filter(|c| bodies[c.body].lost == 0) {
             let p = self.params[c.def.kind as usize];
-            let lap = if ride > 0.0 && c.def.kind == Kind::Cloth { Lap::new(f, &bodies[c.body]) } else { None };
-            c.pose(f, &bodies[c.body], &self.anchors, &p, &self.phase, self.calm, dt, ride, own, lap.as_ref());
+            match c.def.kind {
+                Kind::Tail => {
+                    c.falls = falls;
+                    c.tipsy = if feel.tipsy.is_finite() { feel.tipsy.clamp(0.0, 1.0) } else { 0.0 };
+                    (0..c.rad.len()).for_each(|i| c.rad[i] = c.made[i] * feel.girth(c.along[i]));
+                }
+                Kind::Ear => c.listen(&feel, &bodies[c.body], dt),
+                _ => {}
+            }
+            let b = &bodies[c.body];
+            let ride = if c.def.kind == Kind::Cloth { ride.max(self.squats * (1.0 - limp)).max(seated) } else { ride };
+            let mut lap = if ride > 0.0 && c.def.kind == Kind::Cloth { Lap::new(f, b) } else { None };
+            if let Some(l) = &mut lap {
+                l.tucked = smooth(seated / 0.5);
+            }
+            // How far over she is: her hips' own up against the world's.
+            let over = 1.0 - dot(rotate(b.q, [0.0, 0.0, 1.0]), mul(f.down, -1.0));
+            let lies = limp * smooth((over - 0.18) / 0.5);
+            let fallen = if lies > 0.0 && c.def.kind == Kind::Cloth { Fallen::new(f, b, lies) } else { None };
+            // (A tail is there or it isn't: what is drawn goes over from the one to the other.)
+            let here = if c.def.kind == Kind::Tail { if self.sits { 1.0 - ride } else { 0.0 } } else { seated };
+            c.lies = lies.max(rests).max(here);
+            c.astride = self.ride > 0.5;
+            c.indoors = here;
+            if c.def.kind == Kind::Cloth {
+                c.lies = c.lies.max(self.squats);
+            }
+            c.curls = if c.def.kind == Kind::Tail { rests.max(here) } else { 0.0 };
+            if c.curls > 0.0 {
+                if here > rests { c.snuggle(f, b) } else { c.curl(f, b, laps, &skirt) }
+            }
+            c.pose(f, b, &self.anchors, &p, &self.phase, self.calm, dt, ride, own, lap.as_ref(), fallen.as_ref());
             c.springs(&p, self.calm);
         }
 
@@ -849,6 +1280,8 @@ impl Solver {
                 }
                 let k = self.params[self.chains[*a].def.kind as usize].link;
                 let (l, r) = self.chains.split_at_mut(*b);
+                // (Lying on a seat they are closer together than they hang.)
+                let k = if l[*a].def.kind == Kind::Cloth { k * (1.0 - smooth(l[*a].indoors / 0.7)) } else { k };
                 tie(&mut l[*a], &mut r[0], rest, k);
                 if l[*a].def.kind == Kind::Cloth {
                     sheet(&mut l[*a], &mut r[0], body, at);
@@ -857,7 +1290,7 @@ impl Solver {
             // A tail lies on a skirt, not in it.
             for i in 0..self.chains.len() {
                 let c = &self.chains[i];
-                if c.def.kind != Kind::Tail || bodies[c.body].lost > 0 || ride > 0.5 {
+                if c.def.kind != Kind::Tail || bodies[c.body].lost > 0 || ride > 0.5 || c.riding {
                     continue;
                 }
                 for k in 1..c.x.len() {
@@ -925,7 +1358,7 @@ impl Solver {
 
 impl Body {
     /// Moves the frame of reference with the anchor and works out how the character moves.
-    fn follow(&mut self, f: &Frame, a: Rigid, moved: V3, yaw: f32, dt: f32, real: f32) {
+    fn follow(&mut self, f: &Frame, a: Rigid, moved: V3, yaw: f32, dt: f32, real: f32, seated: f32) {
         let q = a.q;
         let at = add(rotate(q, self.origin), a.t);
         core::mem::swap(&mut self.caps, &mut self.caps0);
@@ -965,6 +1398,8 @@ impl Body {
         }
         (self.q, self.at) = (q, at);
         let down = turn_z(f.down, -self.heading);
+        // (On a seat it is the vehicle that has an up and a down, and her own axes lean with it.)
+        let down = if seated > 0.0 { blend(down, DOWN, smooth(seated)) } else { down };
         self.down = if down.iter().all(|x| x.is_finite()) { unit(down, DOWN) } else { DOWN };
         // This frame -> object space -> the vehicle.
         let back = Rigid { q: [0.0, 0.0, sin(0.5 * self.heading), cos(0.5 * self.heading)], t: at };
@@ -983,6 +1418,12 @@ impl Body {
             let c = if ok { *c } else { Capsule { a: [0.0, 0.0, 1.0e4], b: [0.0, 0.0, 1.0e4], r: 0.0 } };
             self.caps.push(Capsule { a: self.inside(c.a), b: self.inside(c.b), r: c.r });
         }
+        // She lies on the ground, wherever that is: just under her lowest part.
+        self.floor = (f.mood == Mood::Limp || (f.feel.grounded || f.feel.aboard.is_some()) && f.ride < 0.5).then(|| self.caps.iter().filter(|c| c.r > 0.0).flat_map(|c| [dot(c.a, self.down) + c.r, dot(c.b, self.down) + c.r]).fold(f32::MIN, f32::max)).filter(|h| h.abs() < 1.0e3);
+        // (Getting in, the hem gives way to her legs, not to the floor that comes up to it.)
+        if f.mood != Mood::Limp && !f.feel.grounded {
+            self.floor = self.floor.map(|h| h + SUNK * (1.0 - smooth(seated)));
+        }
         if !self.live || self.caps0.len() != self.caps.len() {
             self.caps0.clone_from(&self.caps);
         }
@@ -991,9 +1432,17 @@ impl Body {
 
     /// How far a place in this frame is outside the vehicle, and which way is out.
     fn off_the_seat(&self, field: Option<&Field>, p: V3) -> Option<(f32, V3)> {
-        let (f, s) = (field?, self.seat?);
-        let (d, n) = f.at(add(rotate(s.q, p), s.t));
-        Some((d, rotate(conj(s.q), n)))
+        let ground = self.floor.map(|h| (h - dot(p, self.down), mul(self.down, -1.0)));
+        let seat = field.zip(self.seat).map(|(f, s)| {
+            let (d, n) = f.at(add(rotate(s.q, p), s.t));
+            (d, rotate(conj(s.q), n))
+        });
+        // (The nearest of them.)
+        let near = |a: Option<(f32, V3)>, b: Option<(f32, V3)>| match (a, b) {
+            (Some(g), Some(s)) => Some(if g.0 < s.0 { g } else { s }),
+            (g, s) => g.or(s),
+        };
+        near(near(ground, seat), self.cushion.and_then(|c| c.at(p)))
     }
 
     /// Object space -> this frame of reference.
@@ -1036,7 +1485,6 @@ impl Chain {
             along: arc.iter().map(|a| a / total).collect(),
             solid: arc.iter().map(|a| smooth(a / (if def.kind == Kind::Tail { 0.5 } else { 0.35 } * total))).collect(),
             band: rad.iter().map(|r| if def.kind == Kind::Cloth { FOLDS } else { BAND.max(FUR * r) }).collect(),
-            rad,
             share,
             loose: if def.kind == Kind::Hair { smooth((total - 0.08) / 0.30) } else { 1.0 },
             out_dir,
@@ -1062,6 +1510,21 @@ impl Chain {
             given: vec![[0.0; 3]; n],
             opened: false,
             riding: false,
+            falls: false,
+            lies: 0.0,
+            curls: 0.0,
+            nest: Vec::new(),
+            laid: 0.0,
+            lays: 0,
+            root: DOWN,
+            astride: false,
+            ease: EASE,
+            indoors: 0.0,
+            ways: Vec::new(),
+            swaps: false,
+            steady: 0.0,
+            legs: 1.0,
+            tipsy: 0.0,
             mounting: false,
             sat: false,
             clock: index as f32,
@@ -1069,6 +1532,9 @@ impl Chain {
             flick_in: 2.0 + 1.7 * index as f32,
             flick: 1.0,
             flick_size: 0.0,
+            ear: [(0.0, 0.0); 2],
+            made: rad.clone(),
+            rad,
             out: vec![Rigid::IDENTITY; len.len()],
             len,
             def,
@@ -1081,6 +1547,8 @@ impl Chain {
         self.live = false;
         self.first = true;
         self.age = 0.0;
+        self.ease = EASE;
+        self.swaps = false;
         for o in self.off0.iter_mut().chain(&mut self.off).chain(&mut self.v) {
             *o = [0.0; 3];
         }
@@ -1096,7 +1564,7 @@ impl Chain {
     /// The styled chain this frame, in the body's frame: anchor and second bone blended by
     /// direction, turned part of the way back to hanging, with idle movement and open cloth.
     #[allow(clippy::too_many_arguments)]
-    fn pose(&mut self, f: &Frame, b: &Body, anchors: &[Option<Rigid>], p: &Params, phase: &[f32; 7], calm: f32, dt: f32, ride: f32, own: Option<(&Tails, &Wag)>, lap: Option<&Lap>) {
+    fn pose(&mut self, f: &Frame, b: &Body, anchors: &[Option<Rigid>], p: &Params, phase: &[f32; 7], calm: f32, dt: f32, ride: f32, own: Option<(&Tails, &Wag)>, lap: Option<&Lap>, fallen: Option<&Fallen>) {
         let n = self.def.points.len();
         if n < 2 {
             return;
@@ -1118,13 +1586,30 @@ impl Chain {
         let run = speed * speed / (speed * speed + 9.0) * (1.0 - calm);
         let own = own.filter(|_| self.def.kind == Kind::Tail);
         let idle = p.idle.to_radians() * (1.0 - 0.7 * calm) * (1.0 - 0.6 * run) * (0.75 + 0.25 * sin(phase[3])) * (1.0 - own.map_or(0.0, |o| o.1.weight));
-        self.riding = ride > 0.5 && match self.def.kind {
-            Kind::Cloth => lap.is_some(),
-            Kind::Tail => true,
+        self.riding = match self.def.kind {
+            // (Getting down to the ground and up again her legs move under it: they still push it.)
+            Kind::Cloth => self.astride && lap.is_some(),
+            // (At once: held up by its springs it would press on the ground, and leap when they let go.)
+            Kind::Tail => ride > 0.5 && self.falls || self.lies > 0.04,
             _ => false,
         };
-        self.sat = self.riding && self.def.kind == Kind::Cloth && lap.is_some_and(|l| dot(unit(sub(out, mul(l.down, dot(out, l.down))), out), l.ahead) < -0.7);
-        self.mounting = self.def.kind == Kind::Tail && ride > 0.0;
+        // Which side of her it is on, however far she leans. (On a seat she leans back so far that its place now says little: as it is
+        // sewn on, then. In the rest pose she faces -y, her right is -x.)
+        let flat = lap.map_or(out, |l| {
+            let own = unit(sub(out, mul(l.down, dot(out, l.down))), out);
+            if l.tucked <= 0.0 {
+                return own;
+            }
+            let sewn = sub(mul(l.ahead, -self.out_dir[1]), mul(l.side[1], self.out_dir[0]));
+            unit(blend(own, sewn, l.tucked), own)
+        });
+        self.legs = lap.map_or(1.0, |l| {
+            let spread = (0..2).map(|i| dot(sub(l.knee[i], l.hip[i]), l.side[i])).fold(0.0, f32::max);
+            1.0 - (1.0 - smooth((dot(flat, l.ahead) - 0.3) / 0.4)) * smooth((ride - 0.85) / 0.15) * smooth(l.tucked) * (1.0 - smooth((spread - 0.16) / 0.10))
+        });
+        self.sat = self.riding && self.def.kind == Kind::Cloth && lap.is_some_and(|l| l.tucked < 0.5 && dot(flat, l.ahead) < -0.7);
+        let rope = ride.max(self.lies);
+        self.mounting = self.def.kind == Kind::Tail && rope > 0.0;
         self.clock = (self.clock + dt) % 1000.0;
         let flick = self.ears(dt, calm);
         if self.def.kind == Kind::Cloth {
@@ -1138,12 +1623,11 @@ impl Chain {
         }
         self.opened = true;
         let lies = if lap.is_some() { ride } else { 0.0 };
-        let open = self.open.map(|o| o * (1.0 - lies));
+        let wraps = fallen.map_or(0.0, |l| l.much);
+        let open = self.open.map(|o| o * (1.0 - lies.max(wraps)));
         let knee = f.thighs.map_or(0.4, |t| length(sub(t[0].1, t[0].0)));
         let (mut sway, mut nod, mut arc) = (0.0, 0.0, 0.0);
         let mut shut = self.pose[0];
-        // (Which side of her it is on, however far she leans.)
-        let flat = lap.map_or(out, |l| unit(sub(out, mul(l.down, dot(out, l.down))), out));
         let course = lap.map_or([[0.0; 3]; 6], |l| l.course(self.pose[0], flat));
         for k in 0..n - 1 {
             let t = 0.5 * (self.along[k] + self.along[k + 1]);
@@ -1170,6 +1654,9 @@ impl Chain {
             if flick != 0.0 {
                 q = times(about(unit(sub(out, mul(down, 0.6)), out), flick), q);
             }
+            if self.def.kind == Kind::Ear {
+                q = times(self.ear_turn(qa, k), q);
+            }
             let along = sub(self.def.points[k + 1], self.def.points[k]);
             shut = add(shut, rotate(q, along));
             if open[0] + open[1] > 0.0 {
@@ -1183,12 +1670,17 @@ impl Chain {
                 let to = l.way(&course, self.pose[k], flat, (arc - self.len[k], arc), t);
                 q = times(arc_of(way, unit(blend(unit(way, DOWN), to, lies), way)), q);
             }
+            if let Some(l) = fallen {
+                let way = rotate(q, along);
+                let to = l.way(out, self.pose[k], (arc - self.len[k], arc));
+                q = times(arc_of(way, unit(blend(unit(way, DOWN), to, wraps), way)), q);
+            }
             self.rot[k] = q;
             self.pose[k + 1] = add(self.pose[k], rotate(q, along));
             self.parted[k + 1] = sub(self.pose[k + 1], shut);
         }
-        if self.def.kind == Kind::Tail && (own.is_some() || ride > 0.0) {
-            self.tail_pose(b, qa, own, ride);
+        if self.def.kind == Kind::Tail && (own.is_some() || rope > 0.0) {
+            self.tail_pose(b, qa, own, rope, dt);
         }
         if !self.live {
             self.pose0.clone_from(&self.pose);
@@ -1208,13 +1700,16 @@ impl Chain {
 
     /// The styled tail: its recorded movements, or straight back where it is a rope (then that is only what
     /// the curve is measured from).
-    fn tail_pose(&mut self, b: &Body, qa: Quat, own: Option<(&Tails, &Wag)>, ride: f32) {
+    fn tail_pose(&mut self, b: &Body, qa: Quat, own: Option<(&Tails, &Wag)>, ride: f32, dt: f32) {
         let n = self.def.points.len();
         let (out, across) = (self.away, self.across);
         let down = rotate(qa, DOWN);
         let w = own.map_or(0.0, |o| o.1.weight) * (1.0 - ride);
         let plain: Vec<V3> = (0..n - 1).map(|k| unit(sub(self.pose[k + 1], self.pose[k]), DOWN)).collect();
-        let level = unit(sub(out, mul(b.down, dot(out, b.down))), out);
+        let flat = |v: V3| sub(v, mul(b.down, dot(v, b.down)));
+        // (On her back "out of it" is into the ground, and which way along it anybody's guess: to her feet.)
+        let level = unit(add(flat(out), mul(flat(rotate(qa, DOWN)), 0.6 * self.lies)), out);
+        let (tipsy, time) = (w * self.tipsy, self.clock);
         let mut dir: Vec<V3> = (0..n - 1).map(|k| {
             let t = 0.5 * (self.along[k] + self.along[k + 1]);
             let mut d = plain[k];
@@ -1223,8 +1718,18 @@ impl Chain {
                 // It grows out of her back: the first piece hardly moves, the next ones more and more.
                 let free = w * smooth((t + 0.02) / 0.34);
                 d = unit(blend(d, sub(mul(out, -r[1]), add(mul(across, r[0]), mul(down, r[2]))), free), d);
+                if tipsy > 0.0 {
+                    // Wide, slow and never quite in time with itself, the tip long after the root.
+                    let wide = 0.75 * sin(TAU * 0.31 * time - 3.4 * t) + 0.35 * sin(TAU * 0.193 * time - 2.1 * t + 1.3);
+                    let high = 0.30 * sin(TAU * 0.23 * time - 2.6 * t + 0.7) + 0.22;
+                    d = unit(add(d, mul(add(mul(across, wide), mul(down, high)), tipsy * smooth((t - 0.02) / 0.4))), d);
+                }
             }
-            unit(blend(d, unit(add(level, mul(b.down, 0.3)), level), ride), d)
+            let d = unit(blend(d, unit(add(level, mul(b.down, 0.3)), level), ride), d);
+            match (self.curls > 0.0, self.nest.get(k), self.nest.get(k + 1)) {
+                (true, Some(p), Some(q)) => unit(blend(d, unit(sub(*q, *p), d), if self.live || self.indoors <= 0.0 { self.curls * self.curls } else { self.curls }), d),
+                _ => d,
+            }
         }).collect();
         if w > 0.0 {
             // A gentle curve: no joint bends far, and neighbours share a bend.
@@ -1245,6 +1750,33 @@ impl Chain {
                 }
             }
         }
+        // Between two passages it may have to turn right over: not in one frame.
+        self.steady = if own.is_some_and(|o| o.1.turn >= 1.0) { (self.steady + dt / 0.5).min(1.0) } else { 0.0 };
+        let (most, back) = ((8.0 + 52.0 * smooth((w - 0.75) / 0.2) * smooth(self.steady)) * dt, conj(qa));
+        if self.live && self.ways.len() == dir.len() {
+            for (d, was) in dir.iter_mut().zip(&self.ways) {
+                let was = rotate(qa, *was);
+                let axis = cross(was, *d);
+                let angle = atan2(length(axis), dot(was, *d));
+                if angle > most {
+                    *d = rotate(about(unit(axis, across), most), was);
+                }
+            }
+        }
+        self.ways.clear();
+        self.ways.extend(dir.iter().map(|d| rotate(back, *d)));
+        // On the ground the pose is only what the rope is measured from: the rope as it lies, so that nothing
+        // can leap when a direction turns over. Its root swings round slowly.
+        if self.lies > 0.0 && self.x.len() == n && (self.live || self.indoors <= 0.0) {
+            let much = smooth(self.lies / 0.1);
+            self.root = unit(blend(self.root, dir[0], 1.0 - exp(-dt / 0.2)), dir[0]);
+            dir[0] = unit(blend(dir[0], self.root, much), dir[0]);
+            for k in 1..n - 1 {
+                dir[k] = unit(blend(dir[k], unit(sub(self.x[k + 1], self.x[k]), dir[k]), much), dir[k]);
+            }
+        } else {
+            self.root = dir[0];
+        }
         // Each piece turned from the one before, the shortest way: turned one by one they were twisted
         // against each other, and the tail wrung like a cloth.
         let mut q = qa;
@@ -1258,16 +1790,132 @@ impl Chain {
         }
     }
 
+    /// Where a tail lies when she sits on the ground: out beside her and round to the front, the tip now and
+    /// then lifted a little. `laps`: how much of it she has taken over her lap, and the `skirt` it lies on there.
+    fn curl(&mut self, f: &Frame, b: &Body, laps: f32, skirt: &[V3]) {
+        let (Some(l), Some(floor)) = (Lap::new(f, b), b.floor) else {
+            self.curls = 0.0;
+            return;
+        };
+        let hip = mul(add(l.hip[0], l.hip[1]), 0.5);
+        if self.curls < 0.2 {
+            // (Where most of it is and where it swings to.)
+            let n = self.x.len();
+            let lean = (n / 2..n).map(|i| dot(add(sub(self.x[i], self.x[0]), mul(self.v[i], 0.1)), l.side[1])).sum::<f32>();
+            self.lays = (lean > 0.0) as usize;
+        }
+        let level = |p: V3, up: f32| add(p, mul(b.down, floor - up - dot(p, b.down)));
+        let middle = add(hip, mul(l.ahead, 0.05));
+        let time = self.clock;
+        let tap = sin(TAU * 0.11 * time).max(0.0) * (0.5 + 0.5 * sin(TAU * 0.8 * time));
+        self.nest.clear();
+        self.laid = 0.0;
+        let mut s = 0.0;
+        let far = NEST.max(self.len.iter().sum::<f32>() / ROUND_HER);
+        for i in 0..self.along.len() {
+            if i > 0 {
+                s += self.len[i - 1];
+            }
+            let turn = s / far;
+            let tip = smooth((s - 0.42) / 0.3);
+            let up = 0.6 * self.rad[i] + 0.13 * tip * tap;
+            let p = add(middle, mul(add(mul(l.side[self.lays], sin(turn)), mul(l.ahead, -cos(turn))), far - 0.05 * tip));
+            self.nest.push(level(p, up));
+        }
+        // (From where it grows, piece by piece: one it can't reach it would hunt for, and climb over her.)
+        self.nest[0] = self.x[0];
+        self.nest = in_lengths(&curve(&self.nest), self.x[0], &self.len);
+        if laps > 0.0 {
+            self.over_her_lap(&l, laps, skirt);
+        }
+    }
+
+    /// Takes its nest from the ground beside her over her legs: always over them and what she wears, also on the way.
+    fn over_her_lap(&mut self, l: &Lap, laps: f32, skirt: &[V3]) {
+        let mid = mul(add(l.hip[0], l.hip[1]), 0.5);
+        let up = |p: V3| dot(sub(mid, p), l.down);
+        // As high as it is meant to be, or as her legs and her skirt hold it: smooth, or it would climb each fold in steps.
+        let held = |p: V3, h: f32, thick: f32| {
+            let mut top = h;
+            let mut on = |c: V3, over: f32| {
+                let d = sub(p, c);
+                let aside = sub(d, mul(l.down, dot(d, l.down)));
+                top = soft_max(top, up(c) + over - 2.2 * dot(aside, aside), 0.015);
+            };
+            for i in 0..2 {
+                for (from, to) in [(l.hip[i], l.knee[i]), (l.knee[i], l.foot[i])] {
+                    (0..5).for_each(|k| on(blend(from, to, k as f32 / 4.0), ON_LEGS));
+                }
+            }
+            skirt.iter().for_each(|c| on(*c, ON_SKIRT.0 + ON_SKIRT.1 * thick));
+            add(p, mul(l.down, up(p) - top))
+        };
+        let mut by = vec![self.x[0]];
+        by.extend(OVER_HER_LAP.iter().enumerate().map(|(i, &[x, y, h])| {
+            let k = (i + 1) * (self.rad.len() - 1) / OVER_HER_LAP.len();
+            held(add(mid, add(mul(l.side[self.lays], x), mul(l.ahead, y))), h, self.rad[k])
+        }));
+        let lap = in_lengths(&curve(&by), self.x[0], &self.len);
+        for ((p, q), r) in self.nest.iter_mut().zip(lap).zip(&self.rad) {
+            let on = blend(*p, q, laps);
+            // (Half way there her knee is under it.)
+            *p = blend(on, held(on, up(on), *r), smooth(4.0 * laps * (1.0 - laps)));
+        }
+        let half = self.x.len() / 2;
+        let miss = self.x[half..].iter().zip(&self.nest[half..]).map(|(x, p)| length(sub(*x, *p))).fold(0.0, f32::max);
+        self.laid = laps * (1.0 - smooth((miss - 0.05) / 0.15));
+    }
+
+    /// Where a tail lies when she sits in a vehicle: round her waist and along the top of one thigh, the tip across at the knees. On
+    /// the side away from the door.
+    fn snuggle(&mut self, f: &Frame, b: &Body) {
+        let Some(l) = Lap::new(f, b) else {
+            self.curls = 0.0;
+            return;
+        };
+        let to = f.feel.aboard.map_or(0.0, |v| dot(turn_z(v, -b.heading), l.side[1]));
+        // (Not while she turns round in the door.)
+        let level = (0..2).map(|k| 0.5 * dot(unit(sub(l.knee[k], l.hip[k]), l.down), l.down)).sum::<f32>() < 0.3;
+        if to.abs() > 0.15 && to.is_finite() && (level || !self.live) && self.lays != (to > 0.0) as usize {
+            self.lays = (to > 0.0) as usize;
+            if self.live {
+                // (She moved over to the other seat.)
+                self.settle();
+                self.ease = EASE_SEAT;
+                self.swaps = true;
+            }
+        }
+        let i = self.lays;
+        let mid = mul(add(l.hip[0], l.hip[1]), 0.5);
+        let up = dot(sub(l.knee[0], l.knee[1]), l.down);
+        let knee = sub(blend(l.knee[0], l.knee[1], 0.5 + 0.3 * (up / 0.15).clamp(-1.0, 1.0)), mid);
+        let run = add(mul(l.ahead, dot(knee, l.ahead)), mul(l.down, dot(knee, l.down)));
+        let root = if self.live { self.x[0] } else {
+            f.anchors.get(self.def.anchor).map_or(self.x[0], |a| b.inside(add(rotate(a.q, self.def.points[0]), a.t)))
+        };
+        let d = sub(root, mid);
+        let tap = sin(TAU * 0.11 * self.clock).max(0.0) * (0.5 + 0.5 * sin(TAU * 0.8 * self.clock));
+        let mut by = vec![root, add(add(mid, mul(l.side[i], 0.10)), add(mul(l.ahead, 0.5 * dot(d, l.ahead) - 0.005), mul(l.down, 0.5 * dot(d, l.down) - 0.085)))];
+        by.extend(ON_HER_LAP.iter().map(|&(x, s, h, tip)| add(add(mid, mul(l.side[i], x)), sub(mul(run, s), mul(l.down, h + 0.04 * tip * tap)))));
+        let line = curve(&by);
+        self.nest = in_lengths(&line, root, &self.len);
+    }
+
     /// One step of a tail as a rope: it falls, the air drags on it, it lies on what is under it.
     fn rope(&mut self, b: &Body, field: Option<&Field>, at: f32, dt: f32, old: f32) {
         let n = self.def.points.len();
-        let lag = -(b.rate0 * old + b.rate * (H - old));
+        let still = 1.0 - self.indoors;
+        let lag = -(b.rate0 * old + b.rate * (H - old)) * still;
         for i in 1..n {
             self.given[i] = blend(self.parted0[i], self.parted[i], at);
         }
         self.v[0] = mul(sub(self.pose[0], self.pose0[0]), 1.0 / dt);
         self.x[0] = blend(self.pose0[0], self.pose[0], at);
-        let speed = length(b.vel);
+        let vel = mul(b.vel, still);
+        // (Never more than 3 m/s2 of what the vehicle does: she holds on to it.)
+        let felt = mul(b.acc, 0.3);
+        let acc = blend(b.acc, mul(felt, 1.0 / sqrt(1.0 + dot(felt, felt) / 9.0)), self.indoors);
+        let speed = length(vel);
         let (flow, time) = (speed.min(45.0), self.clock + at * dt);
         let mut was = self.x.clone();
         let mut fell = vec![0.0f32; n];
@@ -1279,13 +1927,21 @@ impl Chain {
             let beat = |hz: f32, k: f32| sin(TAU * hz * time - k * s);
             let hz = 1.1 + 0.11 * flow;
             let stir = add(mul(self.across, 0.6 * beat(hz, 4.5) + 0.4 * beat(1.7 * hz, 7.0)), mul(b.down, 0.5 * beat(1.3 * hz, 5.5)));
-            let air = add(mul(add(b.vel, v), -1.0), mul(stir, 0.16 * flow));
+            let air = add(mul(add(vel, v), -1.0), mul(stir, 0.16 * flow));
             let dir = unit(sub(x, was[i - 1]), b.down);
             let flat = mul(dir, dot(air, dir));
             let drag = mul(add(sub(air, flat), mul(flat, 0.25)), DRAG * length(air).min(40.0) * (0.3 + 0.7 * smooth(s / 0.4)));
-            let mut nv = add(v, mul(sub(add(mul(b.down, WEIGHT), drag), b.acc), H));
+            let mut nv = add(v, mul(sub(add(mul(b.down, WEIGHT), drag), acc), H));
             // (Muscle and fur: its pieces don't swing on their own for long.)
             nv = mul(add(nv, mul(sub(self.v[i - 1], nv), 1.0 - exp(-6.0 * H))), exp(-1.4 * H));
+            if let (true, Some(to)) = (self.curls > 0.0, self.nest.get(i)) {
+                // She lays it there: a soft pull, her own strength against its weight.
+                let k = self.curls * smooth(self.along[i] / 0.15);
+                let pull = mul(sub(*to, x), 55.0);
+                let l = length(pull);
+                let pull = mul(pull, 1.0 / (1.0 + l / (13.0 + 12.0 * self.indoors)));
+                nv = mul(add(nv, mul(sub(pull, mul(b.down, 0.9 * WEIGHT)), k * H)), exp(-(11.0 - 4.0 * self.indoors) * k * H));
+            }
             fell[i] = length(nv);
             self.x[i] = add(x, mul(nv, H));
         }
@@ -1352,7 +2008,8 @@ impl Chain {
                         out_of[i] = up;
                     }
                 }
-                for (c, c0) in b.caps.iter().zip(&b.caps0) {
+                // (Lying round her it goes under an arm she leans on: the thin ones.)
+                for (c, c0) in b.caps.iter().zip(&b.caps0).filter(|c| self.curls <= 0.0 || c.0.r > 0.05) {
                     let near = nearest(blend(c0.a, c.a, at), blend(c0.b, c.b, at), self.x[i]);
                     let d = sub(self.x[i], near);
                     let r = (c.r + PRESS * self.rad[i]) * self.solid[i];
@@ -1365,12 +2022,18 @@ impl Chain {
         }
         for i in 1..n {
             let mut go = sub(self.x[i], was[i]);
+            if self.curls > 0.0 {
+                // She lays it round her without haste, whatever pulls at it.
+                let most = (FASTEST + (CALM - FASTEST) * smooth(self.curls / 0.3)) * H;
+                go = mul(go, 1.0 / sqrt(1.0 + dot(go, go) / (most * most)));
+                self.x[i] = add(was[i], go);
+            }
             if pressed[i] > 0.0 {
                 // Lying on something it stays where it is until something pulls hard enough.
                 let up = out_of[i];
                 let slide = sub(go, mul(up, dot(go, up)));
                 let l = length(slide);
-                let grip = FRICTION * WEIGHT * H * H * (1.0 + 40.0 * pressed[i]);
+                let grip = FRICTION * WEIGHT * H * H * (1.0 + 40.0 * pressed[i]) * (1.0 - 0.8 * self.indoors);
                 let keep = if l > grip { 1.0 - grip / l } else { 0.0 };
                 self.x[i] = sub(self.x[i], mul(slide, 1.0 - keep));
                 go = sub(self.x[i], was[i]);
@@ -1378,9 +2041,57 @@ impl Chain {
             // (Pushing it off something must not make it faster than it was.)
             let v = mul(go, 1.0 / H);
             let l = length(v);
-            let most = (fell[i] + 0.4).min(FASTEST);
+            let most = (fell[i] + 0.4 * (1.0 - self.curls)).min(FASTEST);
             self.v[i] = if l > most { mul(v, most / l) } else { v };
         }
+    }
+
+    /// Which side of her an ear is on: -1 her left, 1 her right (the rest pose faces -y, so her left is at +x there).
+    fn ear_side(&self) -> f32 {
+        if self.def.points.first().is_some_and(|p| p[0] > 0.0) { -1.0 } else { 1.0 }
+    }
+
+    /// Turns an ear to what it hears, or lays it flat.
+    fn listen(&mut self, f: &Feel, b: &Body, dt: f32) {
+        let side = self.ear_side();
+        let to = f.heard[if side < 0.0 { 0 } else { 1 }].map_or(0.0, |v| {
+            // Seen from the head: its own ahead, right and up.
+            let v = rotate(conj(b.q), v);
+            let (right, ahead) = (-v[0], -v[1]);
+            if !(right * right + ahead * ahead > 1.0e-6) {
+                return 0.0;
+            }
+            // How far round to this ear's side it is; what is right behind her has both ears turn back.
+            let round = atan2(right * side, ahead).to_degrees();
+            let round = if round < -140.0 { round + 360.0 } else { round };
+            (round - EAR_OPEN).clamp(-EAR_IN, EAR_OUT).to_radians()
+        });
+        // Tipsy, her left ear hangs.
+        let hangs = if side < 0.0 { 0.42 * f.tipsy.clamp(0.0, 1.0) } else { 0.0 };
+        let flat = f.flat.clamp(0.0, 1.0).max(hangs);
+        for (s, want) in self.ear.iter_mut().zip([to * (1.0 - flat), flat]) {
+            if want.is_finite() {
+                let (x, v) = glide(s.0, s.1, want, EAR_TIME, dt);
+                *s = if x.is_finite() && v.is_finite() { (x, v) } else { (0.0, 0.0) };
+            }
+        }
+    }
+
+    /// That turn for piece `k`, about the head's own axes: the foot of an ear hardly moves, its shell does.
+    fn ear_turn(&self, qa: Quat, k: usize) -> Quat {
+        let [(turn, _), (flat, _)] = self.ear;
+        if turn.abs() < 1.0e-4 && flat.abs() < 1.0e-4 {
+            return ONE;
+        }
+        let share = (0.55 + 0.3 * k as f32).min(1.0);
+        let side = self.ear_side();
+        // (In the rest pose she faces -y: her right is -x.)
+        let (up, right, ahead) = (rotate(qa, [0.0, 0.0, 1.0]), rotate(qa, [-1.0, 0.0, 0.0]), rotate(qa, [0.0, -1.0, 0.0]));
+        // Outward for the right ear is clockwise from above.
+        let round = about(up, -side * turn * share);
+        let back = about(right, flat * EAR_BACK.to_radians() * share);
+        let down = about(ahead, side * flat * EAR_DOWN.to_radians() * share);
+        times(down, times(back, round))
     }
 
     /// An ear twitches now and then: one or two quick turns.
@@ -1467,7 +2178,7 @@ impl Chain {
         let limit = |w: f32| w / sqrt(1.0 + (w / p.turn_max.max(0.1)) * (w / p.turn_max.max(0.1)));
         let lag = -p.turn * awake * (limit(b.rate0) * old + limit(b.rate) * (H - old));
         let rate = limit(b.turn);
-        let push = add(mul(b.acc, -p.inertia), mul(b.vel, -p.wind));
+        let push = add(mul(b.acc, -p.inertia * (1.0 - 0.5 * self.indoors)), mul(b.vel, -p.wind * (1.0 - self.indoors)));
         let m = p.inertia_max.max(0.1);
         let push = mul(push, awake / sqrt(1.0 + dot(push, push) / (m * m)));
         let spin = p.swing_out * awake * rate * rate;
@@ -1511,7 +2222,7 @@ impl Chain {
             for ((c, c0), leg) in b.caps.iter().zip(&b.caps0).zip(&b.legs).filter(|l| !self.sat && (!self.riding || *l.1 == Leg::No)) {
                 goal = if cloth && *leg != Leg::No {
                     // Over the leg, not to whichever side of it the point has got.
-                    let (c, c0) = (with_foot(c, *leg), with_foot(c0, *leg));
+                    let (c, c0) = (thin(with_foot(c, *leg), self.legs), with_foot(c0, *leg));
                     let (ca, cb) = (blend(c0.a, c.a, at), blend(c0.b, c.b, at));
                     let n = outside(sub(goal, from), self.away, self.across);
                     add(goal, mul(n, soft_push(under(goal, n, ca, cb, self.reach(i, here, ca, cb, c.r), self.band[i]), self.band[i])))
@@ -1546,12 +2257,12 @@ impl Chain {
             for ((c, c0), leg) in b.caps.iter().zip(&b.caps0).zip(&b.legs).filter(|l| !self.sat && (!self.riding || *l.1 == Leg::No)) {
                 if cloth && *leg != Leg::No {
                     let n = outside(sub(nx, from), self.away, self.across);
-                    self.lift(&mut nx, &mut nv, i, here, n, &with_foot(c, *leg), &with_foot(c0, *leg), at, dt);
+                    self.lift(&mut nx, &mut nv, i, here, n, &thin(with_foot(c, *leg), self.legs), &with_foot(c0, *leg), at, dt);
                 } else {
                     self.collide(&mut nx, &mut nv, i, here, c, c0, at, dt);
                 }
             }
-            if let (true, Some((far, up))) = (self.riding && !self.sat && i > 1, b.off_the_seat(field, nx)) {
+            if let (true, Some((far, up))) = ((self.riding && !self.sat || cloth && self.lies > 0.1 || self.def.kind == Kind::Tail && b.floor.is_some()) && i > 1, b.off_the_seat(field, nx)) {
                 let deep = (self.rad[i] + 0.012 - far).min(0.08);
                 if deep > 0.0 {
                     nx = add(nx, mul(up, 0.5 * deep));
@@ -1669,7 +2380,7 @@ impl Chain {
         }
         let back = [0.0, 0.0, sin(0.5 * b.heading), cos(0.5 * b.heading)];
         let undo = conj(anchor.q);
-        let left = 1.0 - smooth(self.age / EASE);
+        let left = if self.ease < 1.0e-3 { 0.0 } else { 1.0 - smooth(self.age / self.ease) };
         for i in 1..n {
             self.shown[i] = blend(self.off0[i], self.off[i], part);
         }
@@ -1689,6 +2400,8 @@ impl Chain {
         }
         // Where the simulated curve is, and (after a reset not the same) the drawn one.
         let (mut own, mut p, mut before) = (self.pose[0], self.pose[0], self.hold);
+        let (mut prev, mut old) = (self.hold, ONE);
+        let tail = self.def.kind == Kind::Tail && self.ease > EASE;
         for k in 0..n - 1 {
             let i = k + 1;
             let off = self.shown[i];
@@ -1706,11 +2419,34 @@ impl Chain {
             } else {
                 normal4(times(bend, self.rot[k]))
             };
+            let hinge = before;
             before = style;
+            // A tail's long way to another place: joint by joint, or its pieces, each going its own way, would be wrung against each other.
+            let joint = tail && k > 0 && !self.swaps;
             if self.first {
-                self.fade[k] = times(conj(style), times(self.hold, self.drawn[k]));
+                self.fade[k] = if joint { times(conj(old), self.drawn[k]) } else { times(conj(style), times(self.hold, self.drawn[k])) };
+                old = self.drawn[k];
             }
-            let q = if left > 0.0 { normal4(times(style, part_of(self.fade[k], left))) } else { style };
+            let mut q = if left <= 0.0 {
+                style
+            } else if joint {
+                normal4(times(prev, between(times(conj(hinge), style), self.fade[k], left)))
+            } else {
+                normal4(times(style, part_of(self.fade[k], left)))
+            };
+            if tail && left > 0.0 && k > 0 && self.swaps {
+                // Only its direction, turned from the piece before the shortest way, and not far.
+                let along = sub(self.def.points[i], self.def.points[k]);
+                let (from, mut to) = (rotate(prev, along), rotate(q, along));
+                let was = unit(rotate(prev, sub(self.def.points[k], self.def.points[k - 1])), from);
+                let axis = cross(was, unit(to, was));
+                let (angle, most) = (atan2(length(axis), dot(was, unit(to, was))), 40.0f32.to_radians());
+                if angle > most {
+                    to = rotate(about(unit(axis, self.across), most), was);
+                }
+                q = normal4(times(arc_of(from, to), prev));
+            }
+            prev = q;
             self.drawn[k] = times(conj(self.hold), q);
             let turn = normal4(times(times(back, q), undo));
             let at = add(rotate(back, p), b.at);
@@ -1757,7 +2493,7 @@ fn sheet(a: &mut Chain, b: &mut Chain, body: &Body, at: f32) {
         let n = outside(along, away, across);
         let rad = 0.5 * (a.rad[i] + b.rad[i]);
         for ((c, c0), leg) in body.caps.iter().zip(&body.caps0).zip(&body.legs).filter(|l| *l.1 != Leg::No) {
-            let (c, c0) = (with_foot(c, *leg), with_foot(c0, *leg));
+            let (c, c0) = (thin(with_foot(c, *leg), 0.5 * (a.legs + b.legs)), with_foot(c0, *leg));
             let (ca, cb) = (blend(c0.a, c.a, at), blend(c0.b, c.b, at));
             // s: from one column to the other; t: from this pair of points towards the one above.
             for (s, t) in SPOTS {
@@ -1785,6 +2521,11 @@ fn sheet(a: &mut Chain, b: &mut Chain, body: &Body, at: f32) {
             }
         }
     }
+}
+
+/// So much of a leg (0: none of it).
+fn thin(c: Capsule, much: f32) -> Capsule {
+    Capsule { r: c.r * much - 0.08 * (1.0 - much), ..c }
 }
 
 /// A lower leg as cloth meets it: longer by the foot, which points on from it when it swings back.
@@ -1828,14 +2569,14 @@ const DOWN: V3 = [0.0, 0.0, -1.0];
 const PI: f32 = core::f32::consts::PI;
 const TAU: f32 = core::f32::consts::TAU;
 
-fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
-fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
-fn mul(a: V3, s: f32) -> V3 { [a[0] * s, a[1] * s, a[2] * s] }
-fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
-fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
-fn length(a: V3) -> f32 { sqrt(dot(a, a)) }
-fn blend(a: V3, b: V3, t: f32) -> V3 { add(a, mul(sub(b, a), t)) }
-fn unit(a: V3, or: V3) -> V3 {
+pub(crate) fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+pub(crate) fn sub(a: V3, b: V3) -> V3 { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+pub(crate) fn mul(a: V3, s: f32) -> V3 { [a[0] * s, a[1] * s, a[2] * s] }
+pub(crate) fn dot(a: V3, b: V3) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+pub(crate) fn cross(a: V3, b: V3) -> V3 { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+pub(crate) fn length(a: V3) -> f32 { sqrt(dot(a, a)) }
+pub(crate) fn blend(a: V3, b: V3, t: f32) -> V3 { add(a, mul(sub(b, a), t)) }
+pub(crate) fn unit(a: V3, or: V3) -> V3 {
     let l = length(a);
     if l > 1.0e-7 { return mul(a, 1.0 / l); }
     let l = length(or);
@@ -1846,12 +2587,12 @@ fn square(a: V3) -> V3 {
     unit(cross(a, if a[2].abs() < 0.8 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }), [1.0, 0.0, 0.0])
 }
 fn dot4(a: Quat, b: Quat) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] }
-fn normal4(q: Quat) -> Quat {
+pub(crate) fn normal4(q: Quat) -> Quat {
     let l = sqrt(dot4(q, q));
     if l > 1.0e-7 { q.map(|x| x / l) } else { ONE }
 }
-fn conj(q: Quat) -> Quat { [-q[0], -q[1], -q[2], q[3]] }
-fn times(a: Quat, b: Quat) -> Quat {
+pub(crate) fn conj(q: Quat) -> Quat { [-q[0], -q[1], -q[2], q[3]] }
+pub(crate) fn times(a: Quat, b: Quat) -> Quat {
     [
         a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
         a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
@@ -1859,30 +2600,30 @@ fn times(a: Quat, b: Quat) -> Quat {
         a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
     ]
 }
-fn rotate(q: Quat, v: V3) -> V3 {
+pub(crate) fn rotate(q: Quat, v: V3) -> V3 {
     let u = [q[0], q[1], q[2]];
     let t = mul(cross(u, v), 2.0);
     add(add(v, mul(t, q[3])), cross(u, t))
 }
-fn between(a: Quat, b: Quat, t: f32) -> Quat {
+pub(crate) fn between(a: Quat, b: Quat, t: f32) -> Quat {
     let s = if dot4(a, b) < 0.0 { -1.0 } else { 1.0 };
     let m = |i: usize| a[i] + (s * b[i] - a[i]) * t;
     normal4([m(0), m(1), m(2), m(3)])
 }
 /// The rotation `q` with its angle times `t`: an even speed, also for large angles.
-fn part_of(q: Quat, t: f32) -> Quat {
+pub(crate) fn part_of(q: Quat, t: f32) -> Quat {
     let s = if q[3] < 0.0 { -1.0 } else { 1.0 };
     let v = [s * q[0], s * q[1], s * q[2]];
     let l = length(v);
     if l < 1.0e-6 { return ONE; }
     about(mul(v, 1.0 / l), 2.0 * t * atan2(l, s * q[3]))
 }
-fn about(axis: V3, angle: f32) -> Quat {
+pub(crate) fn about(axis: V3, angle: f32) -> Quat {
     let (s, c) = (sin(0.5 * angle), cos(0.5 * angle));
     [axis[0] * s, axis[1] * s, axis[2] * s, c]
 }
 /// Shortest rotation taking direction `a` to direction `b`.
-fn arc_of(a: V3, b: V3) -> Quat {
+pub(crate) fn arc_of(a: V3, b: V3) -> Quat {
     let (a, b) = (unit(a, [0.0, 0.0, -1.0]), unit(b, a));
     let c = cross(a, b);
     let w = 1.0 + dot(a, b);
@@ -1893,11 +2634,11 @@ fn turn_z(v: V3, a: f32) -> V3 {
     let (s, c) = (sin(a), cos(a));
     [c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]]
 }
-fn nearest(a: V3, b: V3, p: V3) -> V3 {
+pub(crate) fn nearest(a: V3, b: V3, p: V3) -> V3 {
     let ab = sub(b, a);
     blend(a, b, (dot(sub(p, a), ab) / dot(ab, ab).max(1.0e-9)).clamp(0.0, 1.0))
 }
-fn smooth(t: f32) -> f32 {
+pub(crate) fn smooth(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -1905,7 +2646,7 @@ fn smooth(t: f32) -> f32 {
 fn soft_push(d: f32, band: f32) -> f32 {
     if d <= -band { 0.0 } else if d >= band { d } else { (d + band) * (d + band) / (4.0 * band) }
 }
-fn soft_max(a: f32, b: f32, k: f32) -> f32 {
+pub(crate) fn soft_max(a: f32, b: f32, k: f32) -> f32 {
     let h = (k - (a - b).abs()).max(0.0);
     a.max(b) + h * h / (4.0 * k)
 }
@@ -1915,8 +2656,45 @@ fn wrap(mut a: f32) -> f32 {
     while a < -PI { a += TAU; }
     a
 }
+/// Points on a smooth curve through `p`, a dozen to a piece.
+pub(crate) fn curve(p: &[V3]) -> Vec<V3> {
+    let n = p.len();
+    let lean = |i: usize| {
+        let (a, b) = (p[i.saturating_sub(1)], p[(i + 1).min(n - 1)]);
+        mul(sub(b, a), if i == 0 || i == n - 1 { 1.0 } else { 0.5 })
+    };
+    let mut out = Vec::with_capacity(12 * n);
+    for k in 0..n - 1 {
+        for s in 0..12 {
+            let u = s as f32 / 12.0;
+            let (u2, u3) = (u * u, u * u * u);
+            let ends = add(mul(p[k], 2.0 * u3 - 3.0 * u2 + 1.0), mul(p[k + 1], 3.0 * u2 - 2.0 * u3));
+            out.push(add(ends, add(mul(lean(k), u3 - 2.0 * u2 + u), mul(lean(k + 1), u3 - u2))));
+        }
+    }
+    out.push(p[n - 1]);
+    out
+}
+
+/// A line in a tail's own lengths, each piece straight: in a nest that is too short it never comes to rest.
+fn in_lengths(line: &[V3], root: V3, len: &[f32]) -> Vec<V3> {
+    let mut out = Vec::with_capacity(len.len() + 1);
+    out.push(root);
+    let mut k = 0;
+    for (j, &l) in len.iter().enumerate() {
+        let from = out[j];
+        while k + 1 < line.len() && length(sub(line[k], from)) < l {
+            k += 1;
+        }
+        let last = sub(line[line.len() - 1], line[line.len() - 2]);
+        let way = if length(sub(line[k], from)) < l { last } else { sub(line[k], from) };
+        out.push(add(from, mul(unit(way, last), l)));
+    }
+    out
+}
+
 /// Critically damped approach of (value, rate) to `goal` with time constant `tau`, exact in `dt`.
-fn glide(x: f32, v: f32, goal: f32, tau: f32, dt: f32) -> (f32, f32) {
+pub(crate) fn glide(x: f32, v: f32, goal: f32, tau: f32, dt: f32) -> (f32, f32) {
     let y = 1.0 / tau;
     let e = exp(-y * dt);
     let j0 = x - goal;
@@ -1925,33 +2703,33 @@ fn glide(x: f32, v: f32, goal: f32, tau: f32, dt: f32) -> (f32, f32) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn sqrt(x: f32) -> f32 {
+pub(crate) fn sqrt(x: f32) -> f32 {
     use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
     // SAFETY: SSE is part of x86_64.
     unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x.max(0.0)))) }
 }
 #[cfg(not(target_arch = "x86_64"))]
-fn sqrt(x: f32) -> f32 {
+pub(crate) fn sqrt(x: f32) -> f32 {
     if !(x > 0.0) { return 0.0; }
     let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1FC0_0000);
     for _ in 0..4 { y = 0.5 * (y + x / y); }
     y
 }
-fn sin(x: f32) -> f32 {
+pub(crate) fn sin(x: f32) -> f32 {
     let mut r = x - TAU * ((x / TAU + if x < 0.0 { -0.5 } else { 0.5 }) as i32) as f32;
     if r > 0.5 * PI { r = PI - r; } else if r < -0.5 * PI { r = -PI - r; }
     let s = r * r;
     r * (1.0 + s * (-1.0 / 6.0 + s * (1.0 / 120.0 + s * (-1.0 / 5040.0 + s * (1.0 / 362_880.0)))))
 }
-fn cos(x: f32) -> f32 { sin(x + 0.5 * PI) }
-fn exp(x: f32) -> f32 {
+pub(crate) fn cos(x: f32) -> f32 { sin(x + 0.5 * PI) }
+pub(crate) fn exp(x: f32) -> f32 {
     let x = x.clamp(-80.0, 80.0);
     let k = (x * core::f32::consts::LOG2_E + if x < 0.0 { -0.5 } else { 0.5 }) as i32;
     let r = x - k as f32 * core::f32::consts::LN_2;
     let e = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r / 720.0)))));
     e * f32::from_bits(((k + 127) as u32) << 23)
 }
-fn atan2(y: f32, x: f32) -> f32 {
+pub(crate) fn atan2(y: f32, x: f32) -> f32 {
     let (ax, ay) = (x.abs(), y.abs());
     let (lo, hi) = (ax.min(ay), ax.max(ay));
     if !(hi > 1.0e-20) { return 0.0; }

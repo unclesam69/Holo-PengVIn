@@ -27,6 +27,28 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
 - `own_tail = false` leaves her tail to physics alone. Its own movements need a clip file too
   (`HoloTail.anim`, not part of the mod); they follow the expression chosen in the menu.
 - `tail_body` (1.3) is how thick the tail's fur is, 1 as modelled.
+- She notices things: her ears turn to voices, engines and sirens, lie flat at gunfire, and her tail's fur stands on
+  end when something frightens her. Rain and water soak the tail; she shakes it when she is out of it.
+  `reactions = false` turns all of that off.
+- What she eats and drinks goes to her own mouth, not to where Lucia's would be (`sips = false`: as the game has it).
+  Food and drink make her tail wag.
+- Food makes her ears turn and her tail wag: restaurants, bars and food shops as she walks up to them, fruit stalls,
+  barbecues, a taco van, a burger on a table (`food = false`: no). The places are from "GTA VI Landmarks Data" (CC BY
+  4.0) by gtadb.org and contributors, <https://map.gtadb.org>.
+- A few beers show: she blushes, sways, giggles now and then, one ear hangs and the tail swings wide. It follows how
+  drunk the game says she is (`tipsy = false`: no).
+- Left standing with nothing to do she yawns, rocks from side to side, sighs, and after a minute and a half she
+  sits down on the ground with her tail round her. Any control gets her up again. Not while someone talks to her, when
+  she is wanted or when cars pass close by. `sits = false`, or the switch in her menu (L), keeps her on her feet;
+  `bored = false` turns all of it off.
+- L, then *Gestures*: a stretch, a teasing lean, a giggle and more, standing still with empty hands (they are in
+  `HoloStyle.anim` too). She makes some of them by herself when nothing happens.
+- Sitting there she takes her tail on her lap and combs it (`grooms = false`: no). Late at night she yawns more, her ears hang,
+  and left sitting she nods off until something loud or a control wakes her (`sleepy = false`: no).
+- Small sounds of her own: boots, the swish of her tail, sitting down, combing. The files aren't part of the mod: `tools/holo_sounds.py`
+  makes them from your own copies of the VR games, into `mods/sounds/holo` in the data folder. Needs `pw-cat` (PipeWire).
+  `sounds = 0.6` is how loud, `sounds = false` or the switch in her menu turns them off; `steps = false` only her steps.
+- Her daughter Myuri can be chosen under Outfit, if her model is there.
 - On anything she sits astride, her tail and skirt are plain physics: weight, wind, and the shape of the vehicle.
 
 ## Known limits

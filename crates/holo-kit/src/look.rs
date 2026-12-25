@@ -115,5 +115,12 @@ pub fn read_look(glb_path: &str) -> Result<Look, Option<String>> {
         }
     }
     let tex = sidecar.or_else(|| embedded_rgba.map(|(w, h, px)| (w, h, px, 0)));
+    let lined = viper::skirt_lining::line(&mut asset, |uv| {
+        let (w, h, bytes, at) = tex.as_ref()?;
+        let on = |x: f32, n: u32| (((x - x.floor()) * n as f32) as usize).min(n as usize - 1);
+        let i = at + 4 * (on(uv[1], *h) * *w as usize + on(uv[0], *w));
+        bytes.get(i..i + 3)?.try_into().ok()
+    });
+    viper::dlog!("skirt: {lined} points of lining");
     Ok(Look { asset, tex })
 }

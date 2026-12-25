@@ -14,6 +14,7 @@ use crate::glue;
 const MAIN: u32 = 1;
 const MODELS: u32 = 2;
 const FACES: u32 = 3;
+const GESTURES: u32 = 4;
 
 pub struct CharacterMenu {
     of: Rc<RefCell<Character>>,
@@ -31,7 +32,7 @@ impl CharacterMenu {
     fn main(&self) -> Vec<Row> {
         let c = self.of.borrow();
         let lead = model_label(c.lead.model);
-        vec![
+        let mut rows = vec![
             Row::toggle(c.lead.name, c.enabled).description(format!("Whether {lead} is drawn as {}. Until the game is closed; the switch for good is in PengVIn's Mods tab.", c.lead.name)),
             Row::submenu("Outfit").detail(label(c.lead, &c.glb)).description("Changes at once. Every .glb file in the mod's models folder can be chosen."),
             if face_morph::has_shapes() {
@@ -41,7 +42,14 @@ impl CharacterMenu {
             },
             Row::toggle("Comes along with the wagon", c.companion.wanted).description("While the other lead is played. Needs the horse and cart mod."),
             Row::toggle("Hair, ears and clothes move", viper::skin_slots::PHYSICS.load(std::sync::atomic::Ordering::Relaxed)),
-        ]
+            Row::toggle("Sits down when bored", crate::temper::SITS.load(std::sync::atomic::Ordering::Relaxed)).description("After a minute and a half of standing about. She gets up at the first touch of the controls."),
+            Row::toggle("Her own small sounds", crate::sounds::VOLUME.load(std::sync::atomic::Ordering::Relaxed) > 0).description("Her boots, the swish of her tail, sitting down, combing. How loud: `sounds` in the settings file."),
+        ];
+        // (Last: the rows are told apart by their number.)
+        if !viper::skin_slots::GESTURES.lock().is_empty() {
+            rows.push(Row::submenu("Gestures").description("What to do now. Only standing still, with nothing in hand."));
+        }
+        rows
     }
 
     fn choose(&self, g: &Game<'_>, key: &str, value: &str) {
@@ -97,6 +105,8 @@ impl MenuHandler for CharacterMenu {
             Event::Toggled { page: MAIN, row: 0, on } => self.of.borrow_mut().set_enabled(g, on),
             Event::Toggled { page: MAIN, row: 3, on } => self.choose(g, "cart_companion", if on { "true" } else { "false" }),
             Event::Toggled { page: MAIN, row: 4, on } => self.choose(g, "physics", if on { "true" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 5, on } => self.choose(g, "sits", if on { "true" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 6, on } => self.choose(g, "sounds", if on { "0.6" } else { "false" }),
             Event::Selected { page: MAIN, row: 1 } => {
                 let lead = self.of.borrow().lead;
                 self.files = models(lead);
@@ -108,6 +118,19 @@ impl MenuHandler for CharacterMenu {
                 let mut page = Page::new(FACES, "Facial expression", face_rows(&self.faces));
                 page.select(self.faces.iter().position(|e| e.id == face_morph::shown().id).unwrap_or(0));
                 menu.push(page);
+            }
+            Event::Selected { page: MAIN, row: 7 } => {
+                let rows = viper::skin_slots::GESTURES.lock().iter().map(|n| Row::action(n.0.as_str())).collect();
+                menu.push(Page::new(GESTURES, "Gestures", rows));
+            }
+            Event::Selected { page: GESTURES, row } => {
+                use std::sync::atomic::Ordering::Relaxed;
+                use viper::skin_slots::{STYLE_ARMS, STYLE_WEIGHT, WISH};
+                if STYLE_WEIGHT.load(Relaxed) == 0 || STYLE_ARMS.load(Relaxed) == 0 {
+                    g.notify("Not now: only standing on the ground, with nothing in hand")?;
+                } else {
+                    WISH.store(row as u32 + 1, Relaxed);
+                }
             }
             Event::Selected { page: MODELS, row } => {
                 if let Some(f) = self.files.get(row) {

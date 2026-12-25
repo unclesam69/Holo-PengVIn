@@ -88,7 +88,9 @@ The model files stay as they are.
 or set per vehicle. When she gets on a model for the first time, `shape.rs` looks it over with the game's own rays,
 from above and below on a 5 cm grid (vehicles only, flag 2; naming her as the one to ignore ignores her vehicle
 too), adds the wheels, which rays miss, from the bones `wheel_*`, and turns that into distances on a grid
-(`Field`). Her body is fixed to the vehicle, so the grid moves with it. The tail is a rope there: weight, drag that
+(`Field`). Vehicles are hollow shells: rooms of less than 30 cm between two pieces count as solid (`filled`), and until
+the shape is known the tail stays up behind her (`UNKNOWN`); before that it once fell into a scooter and stayed in there
+(run 321). Her body is fixed to the vehicle, so the grid moves with it. The tail is a rope there: weight, drag that
 grows with the square of the speed (at 10 m/s about its weight), gusts, stiffness, friction where it lies on
 something. The skirt's front goes over her thighs, past the knees, and falls; at the sides sooner; she sits on the
 back. Both keep out of the vehicle. `style.rs` asks the game whether the model is a motorbike, bicycle, quad or
@@ -102,6 +104,69 @@ changes: her clips turn the upper body, both legs are solved back to the game's 
 (`HoloStyle.anim` beside the models, made by `tools/holo_loco_anim.py`) come from the game and the VR game:
 private, never in git. It stands aside in vehicles, water, falls, cutscenes, with a weapon (arms), and
 whenever the game has her lean on or handle something.
+
+Its gestures have names; the menu's *Gestures* page (`GESTURES`, `WISH`, `MAKES` in `skin_slots.rs`) lists them, and kind 5
+in the file is one she makes only when asked. Five come from the first VR game's touch mode (`--vr1`; `--keep OLD.anim`
+adds them to a file made before without the game's own clips at hand). Test: toml `debug_native = "gesture:5"`.
+
+**What she notices** (`crates/holo-kit/src/senses.rs`, toml `reactions`). `tick` lists who and what is near five times a
+second, `ask` puts questions to the game on its script thread: who is shooting (every frame), who speaks, sirens, alarms,
+explosions, rain, water, whether the sky is open over her. Plain rules make something of it, each with a test:
+`Ears` (which noise each ear turns to, and when it bores her), `Fright`, `Damp`, `Meal`. The engine gets it as `SENSES`
+(`chains::Feel`): ears are turned about the head's axes before the springs (`listen`, `ear_turn`), the tail's thickness is a
+scaling about each piece's middle line in its matrix (`girth`, `thicker`), so a frightened tail is a brush and a wet one
+a rope. The moods of the tail follow (`style.rs`). Test: toml `debug_feel = "1/1/0"` (flat, fur, wet; `-` as it comes).
+
+**Beer, boredom, food** (`crates/holo-kit/src/temper.rs`, toml `tipsy`, `bored`, `sits`, `food`). Rules with a test each:
+`Tipsy` (follows _GET_PED_DRUNKNESS; drives `DRUNK`, the sway in `loco.rs`, `Feel::tipsy` for tail and left ear, `BLUSH`
+and the face *Tipsy*), `Bored` (40 s: a quiet gesture every 22 s, 92 s: she sits down by the game's own scenario "Ground
+Bored", 0x1C9DE9F9, the one thing in this mod that gives her a task ("Sit Ground", 0x889397D6, sometimes picks a pose for a
+ledge: she sat in the air); any control, danger or police clears it), `Nose`
+(food is news once in four minutes). What smells of food is in `food.rs`: 178 places (CC BY 4.0, see there), models by
+name (the game's model hash is the first half of MurmurHash3 x64 128 of the name in small letters) and the taco van. The
+game has no question "is a mission on", so nothing here depends on one. Test: toml `debug_temper = "0.9/10"` (how tipsy,
+how many times faster bored; `-` as it comes), `private/temper-run.sh`.
+
+**The blush** (`tools/holo_blush.py`, shape `blush`). Four strokes on a soft patch on each cheek, real geometry lying under the
+skin and pushed out by the shape: the renderer has no transparency there. Its scale: nothing up to 550, all of it
+at 1000. The marks move with every other face shape. Models without them simply don't blush.
+
+**On the ground** (`Fallen`, `rests`, `curl` in `chains.rs`). The ground is just under her lowest part, asked for only while the game
+says she stands, sits or lies on it (`GROUNDED`), never in water or on a ladder. Knocked down or dead, the skirt closes
+round her legs like a blanket and lies on the ground. Sitting on it (the tail's root within 40 cm of it, not
+face down) the tail is a rope she lays round her, to the side it is on, at no more than 1.8 m/s. Two things made it circle or
+leap at first: "straight out of her back" has no direction along the ground once she leans back far, and what is drawn
+is measured from the pose, which turned over with it; on the ground the pose is therefore the rope itself. And a tail a
+metre long needs a wider nest than one of 85 cm (`ROUND_HER`), and must gain no speed from being pushed out of things, or it
+hunts for ever. Getting down and up (`squats`: low, knees raised) the skirt follows the lap as on a bike, but her legs still
+push it. Replay a recording: `chains rest motion.f32 FROM TO`, with `RIG=` the outfit's own chains and `TAILS=` HoloTail.anim:
+with the standard rig alone the game's trouble didn't show.
+
+**In cars, buses, boats** (`Seat`, `Lap::tucked`, `snuggle`, `seated` in `chains.rs`; `ABOARD`, `ENTERS` in `style.rs`). Skirt and tail used to
+hang through the floor of low cars. Nothing is known per vehicle; her own pose says where things are: the seat is under her
+thighs as far as just before the knees, the floor under her feet, both come up under her while she sits down (`SUNK`). The skirt
+goes over her lap, at the sides and behind it lies on the seat and falls before the knees; the weight of all that (`seated`)
+follows how level her thighs are, and when she gets up it is quicker than her legs (`rises`), or she would stand with the skirt
+still gathered before her. The tail lies round her waist, along the top of one thigh, its tip across at the knees
+(`ON_HER_LAP`), on the side away from the door; it is put there at once and only what is drawn goes over (`EASE_SEAT`): swimming
+there it got lost behind her. In there no wind, no turning along with the bend, at most 3 m/s2 of what the car does.
+`ABOARD` is only true when the game has answered that this very model isn't ridden astride (a bike would be a car for one
+frame, and the tail fall into it), and from the open door on (GET_VEHICLE_PED_IS_ENTERING): "in a vehicle" comes 0.6 s
+after she has begun to sit down. The mod's own horse cart doesn't use it (she isn't in the vehicle for the game's
+functions there). Tests: `chains hard ... seat` prints distances with a limit each (`BAD` = too much); a recorded drive:
+`chains car motion.f32`, `UP=1` while she gets up; in the game `private/car-run.sh` (put into cars) and `private/door-run.sh` (by the
+door), cameras `debug_camera = "low"` and `"lap"`.
+
+**Under the skirt** (`skirt_lining.rs`). The dresses are modelled to be seen from outside; inside, cloth and body are partly
+missing. On loading, a skirt (`cloth` chains) gets a plain inside along its hem and a shallow dome a hand above it, in
+the dress's own light cloth and on the same bones. The files stay as they are.
+
+**Eating and drinking** (`Sip` in `skin_slots.rs`, `lips_to` in `senses.rs`, toml `sips`). The game brings a can to the
+original's lips; Holo's mouth is 3 cm lower and 2 cm further forward, so the can was at her eyes. The thing cannot be moved
+(it is drawn by the game), so neck and head bend until her mouth is there: `reach_for`, two joints, one after the
+other. When: how far the thing's own box (GET_MODEL_DIMENSIONS and its place) is from the original's lips, and whether
+it is in front of them. The hand's distance is no use: she also holds a can up to look at it. Where a model's mouth is comes
+from its mouth shapes (`MOUTH` in `face_morph.rs`). The game's own animations for tests: `private/eat-run.sh`.
 
 **Fingers** (`Source::Joint`, `fingers` in `skin_slots.rs`). Joints of a model named like the game's finger bones
 (`SKEL_<L|R>_Finger00` to `43`) bend as those do, each about the middle of her own finger; the knuckles sit where
@@ -129,8 +194,11 @@ with everything else and aren't covered. Paused since 2026-12-24; the notes are 
 
 **The dark spot on her head** (`p_uv` in `native_mesh.rs`). The game lays details of the original's bare skin over
 whatever is drawn with her body, by the mesh's own texture coordinates, from 0 to 1 only. One of them landed in
-the hair on Holo's sheet. Our coordinates are therefore written one sheet to the side (u - 1): her texture repeats
-and looks the same there, the game's details don't.
+the hair on Holo's sheet. Our coordinates are therefore written one sheet to the side and one up (u - 1, v - 1): her
+texture repeats and looks the same there, the game's details don't. They go on with their edge instead: with u - 1 alone
+the sheet's whole left column was drawn out over her, dark bands straight across the tail ("soot", the user's pictures of
+2026-12-24) and stripes on the skirt. Past the corner it is one point. Test: `private/soot-run.sh N MODEL`, runs 376
+(before), 377 (after), 378 (all outfits).
 
 **Models.** `HoloPhys` = HoloFlow with chains and clean hair normals; `HoloBest` = that, polished
 (`tools/holo_polish.py`: straight seams, thin cords, 4096 atlas). Matte cloth and hair: the surface
@@ -164,6 +232,13 @@ changes of outfit in a row (whole and lit every time). Scripts: `private/ride-ru
 Runs 290 to 309 (same day, after the user's remarks): the tail as a rope and the loose skirt on a scooter, a BMX, a
 sport bike, a big motorbike and a quad. Not tested: jet skis, a passenger behind her (the tail would go through them).
 
+Runs 310 to 321 (same day): the can and the burger at her mouth (312, 313), fright, wet fur and ears by `debug_feel` and a
+real explosion (314), the gestures (315, 318), heavy rain (319: weather `am_heavyrain`; plain `rain` only clouds over, and
+SET_RAIN does nothing), into the sea and out again (317), the menu's gesture page as installed (320), the scooter (321, tail stuck inside it) and with that mended scooter, sport
+bike and BMX (322 to 324). Not
+tested: somebody else shooting at her, food and drink bought in the game (the tests play the game's ambient
+animations), eating while driving.
+
 **Known oddities.** Now and then a phone hangs in the air about 1.5 m from the player: a person the game keeps
 there unseen (model 0xb7b4fc806678d5d2) holds it. Plain Lucia's shirt front is missing up close even with none
 of our mods on. A leg can still show at the back hem of a skirt for a moment in a sprint.
@@ -176,6 +251,42 @@ during a run. So: one heavy thing at a time, big work in `private/work/`, runs a
 **Testing** without touching the user's screen: `private/ghost.sh bash private/play.sh N` (hidden desktop,
 own keyboard; KEYS, MODS, MODEL, GO, SHOTS by environment), then `private/sheet.py`. Settings and what is
 switched on are put back afterwards. Still tell the user, since the graphics card is shared.
+### Scenes and costumes (2026-12-24, night)
+
+- The new game's opening put Lucia in a costume without our parts while `tick_player_mesh` stood still for the scene, but
+  `skin_slots::after` went on writing Holo's bones into the list: eyes and teeth floating, arms in shreds.
+- `after` writes nothing now unless all our bones have a place in the list and `Body::worn` says our parts are on her (`is_worn`, asked every
+  frame, also in scenes). A list of bones not seen before waits for one such answer (`trusted`).
+- `Character::follow` looks after what is on, in scenes too: finds our parts in the new outfit (`rebind_outfit`), and for a costume without
+  them puts on the model's default outfit (`tick_costume`, `Costume`). In scenes nothing is built. If the parts are new ones it is
+  built anew afterwards (`can_return`). She is hidden meanwhile: `hide`/`show` keep the one record of whom.
+- So story costumes and bought clothes never show on her.
+- Tests: `debug_native = "costume:N"` (one of Lucia's 272 outfits, `costume:N/scene` as in a scene); a new game on the hidden desktop, see
+  runs 383, 384, 386 (`private/soot-run.sh` with KEYS_: esc, down, enter, down, down, enter, enter, enter). Test runs use a copy of the saves.
+  Not seen: scenes later in the story. Before this: `private/backup-night/*.before-costume.rs`.
+
+### Sitting, nights, sounds, Myuri (2026-12-24, evening)
+
+- `viper/src/sitting.rs`: her arms, head and back over the game's sitting pose: she combs the tail on her lap, or dozes. Wishes come
+  from `temper::Rest` through `sitting::GROOM` / `DOZE` (0 or 1000, 0 at once when a control is touched); `STROKES` and `JERKS` count
+  back. The tail comes over her lap in `chains.rs` (`Feel::groom`, `over_her_lap`). Her hands wait for it (`laid`), at most 5 s.
+  The arm goes from the game's pose to hers about the shoulder (`mix`), not joint by joint: that wound round itself.
+  Bench: `tests/sitting`, scripts `private/work/sitting/{b,all,ut}.sh`, `sum.py`. One jump is left in 126 cases, when the wish is
+  switched at random moments (cart-test346, 144 Hz).
+- Night: `temper::late(hour)`; from ten on she yawns more and her ears hang; sitting, she looks after her tail for a moment, then nods
+  off. Shots and loud things nearby wake her. Expression "asleep" (not in the menu). An expression can shut her eyes only since now:
+  the blinking used to overwrite it, for the yawn too.
+- `holo-kit/src/sounds.rs`: steps, tail, combing, sitting down, through one `pw-cat` process beside the game's audio. Files: 48 kHz mono
+  wav in the data folder, `mods/sounds/holo/<class>_<n>.wav`, made by `tools/holo_sounds.py` from the player's own copies of the VR
+  games; not in git. `skin_slots::MOVED` tells how she moved. The game has none of the calls for a ground material: always "stone".
+  Eating and drinking have files, but are not wired up (the game has its own). Nobody has listened to it yet. In tests
+  `private/work/fakebin` (first in PATH) records it in place of `pw-cat`.
+- Myuri: `tools/vr_holo_rig.py myuri`, `private/work/myuri/make.sh`; an outfit in the menu. Model private, like the others.
+- A skirt over raised knees (the second in which she sits down or gets up) is too short to reach the ground and stands open ahead.
+  Closing it round her legs like for a fall was worse: a tube with its mouth to the front.
+- toml: `grooms`, `sleepy`, `steps` (true), `sounds` (0.6, or false). Test: `debug_temper = "tipsy/times faster/hour"`.
+- Before all this: `private/backup-night/` (sources, and `installed/`). Runs 367-375.
+
 
 ## 1. Where things are
 

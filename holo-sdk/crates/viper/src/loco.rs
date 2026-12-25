@@ -15,9 +15,11 @@
 //! * Standing, she plays passages of the real Holo's, hips over the foot the game has her weight on,
 //!   with a gesture now and then. One passage leads into the next by letting the difference die away.
 //! * With something in her hands (`arms` 0) the hands stay exactly where the game has them.
+//! * Tipsy (`drunk`), she sways over her feet on top of all that ([`Tipsy`]).
 //!
 //! The clips come from `tools/holo_loco_anim.py`, which also describes the file.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 pub type V3 = [f32; 3];
@@ -49,14 +51,21 @@ const ARMS: [usize; 2] = [7, 11];
 /// Thigh, calf, foot.
 const LEGS: [usize; 2] = [15, 18];
 
-/// Seconds: the layer comes in and goes out over these, however suddenly `weight` or `arms` change.
+/// Seconds: the layer comes in and goes out over these, however suddenly `weight` or `arms` change, and over so
+/// much more for each radian her arms have to go. (Always 0.2 s, hands over her head came down at 11 m/s.)
 const FADE_IN: f32 = 0.35;
 const FADE_OUT: f32 = 0.20;
+const FURTHER: f32 = 0.42;
+const LONGEST: f32 = 1.2;
+/// Her arms are given back within this, whatever the way: something is in her hand already.
+const HANDS_BACK: f32 = 0.42;
 /// m/s that a metre of missing the walk by, more than the run, counts for.
 const RUN_GAIN: f32 = 12.0;
-/// How long one passage takes to lead into the next: standing on, and breaking off to walk or turn.
-const LEAD: f32 = 1.0;
+/// How long one passage takes to lead into the next (standing on, and breaking off to walk or turn), and how much
+/// longer for each radian of the arms' way.
+const LEAD: f32 = 0.85;
 const LEAD_FAST: f32 = 0.45;
+const LEAD_FURTHER: f32 = 0.45;
 
 pub struct Input {
     /// Seconds since the last step.
@@ -69,8 +78,10 @@ pub struct Input {
     pub weight: f32,
     /// More weight for the arms: 0 with a weapon or phone in hand, the hands then stay the game's.
     pub arms: f32,
-    /// Unused yet.
-    pub ground: f32,
+    /// There is no time for a gentle way out: she is falling, fighting, aiming.
+    pub hurry: bool,
+    /// How tipsy she is, 0 to 1. It comes and goes over [`SOBER`] seconds, whatever this does.
+    pub drunk: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -80,6 +91,8 @@ enum Kind {
     Calm,
     Gesture,
     GameStands,
+    /// A gesture she only makes when asked to.
+    Wish,
 }
 
 struct Clip {
@@ -148,11 +161,121 @@ impl<const N: usize> Soft<N> {
     }
 }
 
+/// Seconds from sober to as tipsy as can be, and back.
+const SOBER: f32 = 2.0;
+/// Swings a second: from side to side (3), to and fro (2), looking left and right (2), and the weaving of a
+/// walk (2). No two fit into each other, so that together they don't come round again.
+const SWINGS: [f32; 9] = [0.271, 0.173, 0.113, 0.211, 0.137, 0.093, 0.149, 0.229, 0.147];
+/// Now and then she leans a little too far, notices, and catches herself: until when she leans, by when she is
+/// back (and a bit over on the other side), and when it is all over, seconds.
+const CATCH: [f32; 3] = [1.1, 1.5, 2.8];
+
+/// How she sways when she is tipsy. All of it is a function of time alone, so it goes the same way at any frame
+/// rate, and what is higher up can do what is below it does, only later.
+struct Tipsy {
+    level: f32,
+    /// Where each of [`SWINGS`] is, in whole swings (0 to 1).
+    at: [f32; SWINGS.len()],
+    /// Since the last time she caught herself, until the next time after that, and which way she leaned (right, forward).
+    since: f32,
+    gap: f32,
+    way: [f32; 2],
+    /// (Not the one the gestures go by: those are to be the same with and without.)
+    dice: u32,
+}
+
+/// What that does to her right now: the hips' place, the turns (in object space) of hips, chest, head and hanging arms, and
+/// how far the shoulders drop.
+struct Sway {
+    hips: V3,
+    turn: [V3; 3],
+    arms: V3,
+    slack: f32,
+    /// How far hanging arms go out for balance, radians.
+    out: f32,
+}
+
+impl Tipsy {
+    const NEW: Self = Self { level: 0.0, at: [0.0, 0.37, 0.71, 0.13, 0.58, 0.29, 0.83, 0.0, 0.45], since: 4.0, gap: 8.0, way: [0.0; 2], dice: 0x51F1_5EED };
+
+    fn step(&mut self, to: f32, dt: f32) {
+        self.level = slew(self.level, unit_range(to), dt, SOBER, SOBER);
+        if !(self.level > 0.0) {
+            return;
+        }
+        for (at, f) in self.at.iter_mut().zip(SWINGS) {
+            *at += f * dt;
+            *at -= floor(*at);
+        }
+        self.since += dt;
+        if self.since >= self.gap {
+            self.since -= self.gap;
+            self.dice ^= self.dice << 13;
+            self.dice ^= self.dice >> 17;
+            self.dice ^= self.dice << 5;
+            self.gap = 6.0 + (self.dice >> 8) as f32 / (1 << 24) as f32 * 8.0;
+            // The way she will be leaning anyway by then.
+            let [x, y] = self.lean(self.since - CATCH[0]);
+            let l = sqrt(x * x + y * y).max(1.0e-3);
+            self.way = [x / l, y / l];
+        }
+    }
+
+    /// One of the swings as it was `ago` seconds ago.
+    fn swing(&self, k: usize, ago: f32) -> f32 {
+        sin(2.0 * PI * (self.at[k] - SWINGS[k] * ago))
+    }
+
+    /// To the right and forward, each hardly ever more than 1.
+    fn lean(&self, ago: f32) -> [f32; 2] {
+        let s = |k| self.swing(k, ago);
+        [0.58 * s(0) + 0.36 * s(1) + 0.22 * s(2), 0.62 * s(3) + 0.42 * s(4)]
+    }
+
+    /// Leaning too far and catching herself: up to 0.5, quickly back to -0.9 (which takes back most of how she sways
+    /// just then), slowly to 0.
+    fn catch(&self, ago: f32) -> f32 {
+        let t = self.since - ago;
+        let [top, back, end] = CATCH;
+        0.5 * ramp(t, 0.0, top) - 1.4 * ramp(t, top, back) + 0.9 * ramp(t, back, end)
+    }
+
+    fn sway(&self, moving: f32, run: f32) -> Sway {
+        // (Walking she has to look after her feet, running all the more.)
+        let much = self.level * mix(mix(1.0, 0.5, moving), 0.07, run);
+        let weave = self.level * moving * (1.0 - run);
+        // Leaning by so many degrees to the side and forward, and by so many more while catching herself, looking aside, weaving.
+        let part = |ago: f32, side: f32, ahead: f32, more: f32, aside: f32, weaving: f32| -> V3 {
+            let ([x, y], c) = (self.lean(ago), self.catch(ago) * more);
+            let look = 0.6 * self.swing(5, ago) + 0.4 * self.swing(6, ago);
+            let w = 0.65 * self.swing(7, ago) + 0.35 * self.swing(8, ago);
+            // (About +X: back, about +Y: to the right, about +Z: to the left.)
+            scale([-(y * ahead + self.way[1] * c) * much, (x * side + self.way[0] * c) * much + w * weaving * weave, look * aside * much - w * 0.7 * weaving * weave], RAD)
+        };
+        let ([x, y], c) = (self.lean(0.0), self.catch(0.0) * 0.013);
+        let w = 0.65 * self.swing(7, 0.0) + 0.35 * self.swing(8, 0.0);
+        Sway {
+            // (A little lower: the knees are soft.)
+            hips: [(0.031 * x + self.way[0] * c) * much + 0.012 * w * weave, (0.018 * y + self.way[1] * c) * much, -0.007 * much],
+            turn: [part(0.10, 2.0, 1.2, 1.0, 1.0, 1.0), part(0.40, 5.8, 3.4, 3.4, 2.6, 3.6), part(0.80, 5.8, 3.8, 4.4, 3.6, 2.4)],
+            arms: part(0.70, 3.6, 2.4, 2.4, 2.2, 2.2),
+            slack: much,
+            out: 8.0 * RAD * much * ramp(self.since, CATCH[0] - 0.1, CATCH[1] + 0.1) * (1.0 - ramp(self.since, CATCH[1] + 0.2, CATCH[2] + 0.4)),
+        }
+    }
+}
+
 pub struct Loco {
     steps: usize,
     clips: Vec<Clip>,
     calm: Vec<usize>,
     gestures: Vec<usize>,
+    /// Every gesture there is: its clip, its name, the face that goes with it.
+    named: Vec<(usize, String, String)>,
+    /// The one asked for, and for how long yet.
+    wish: Option<(usize, f32)>,
+    /// Whether the one that plays was asked for.
+    asked: bool,
     bind: [Pose; COUNT],
     has: [bool; COUNT],
     /// Turns a thigh's or calf's own frame: the axis the knee bends about, in the thigh's frame.
@@ -186,9 +309,12 @@ pub struct Loco {
     next: f32,
     rest: Option<Rest>,
     shown: Option<(Frame, Frame, f32)>,
+    /// The walk's part in the last frame.
+    walked: Option<Frame>,
     dice: u32,
     /// The calm passage and the gesture played last, as places in their lists.
     last: [usize; 2],
+    tipsy: Tipsy,
 }
 
 impl Loco {
@@ -213,6 +339,7 @@ impl Loco {
                 2 => Kind::Calm,
                 3 => Kind::Gesture,
                 4 => Kind::GameStands,
+                5 => Kind::Wish,
                 _ => return None,
             };
             let strides = r.take(1)?[0] as usize;
@@ -236,7 +363,7 @@ impl Loco {
                 }
                 frames.push(f);
             }
-            if matches!(kind, Kind::Calm | Kind::Gesture) {
+            if matches!(kind, Kind::Calm | Kind::Gesture | Kind::Wish) {
                 // Which leg she stands on is the game's; from her comes how she moves over it.
                 for k in 0..2 {
                     let mean = frames.iter().map(|f: &Frame| f.hips[k]).sum::<f32>() / n as f32;
@@ -247,6 +374,16 @@ impl Loco {
         }
         let of = |k: Kind| -> Vec<usize> { (0..clips.len()).filter(|&i| clips[i].kind == k).collect() };
         let (calm, gestures) = (of(Kind::Calm), of(Kind::Gesture));
+        // What they are called and the face to each. (Older files end here.)
+        let mut named = Vec::new();
+        for (i, _) in clips.iter().enumerate().filter(|(_, c)| matches!(c.kind, Kind::Gesture | Kind::Wish)) {
+            let mut text = || {
+                let n = r.take(1)?[0] as usize;
+                Some(String::from(core::str::from_utf8(r.take(n)?).ok()?))
+            };
+            let (Some(name), Some(face)) = (text(), text()) else { break };
+            named.push((i, name, face));
+        }
         let walks = |k: Kind, run: bool| clips.iter().any(|c| c.kind == k && c.run == run);
         if calm.is_empty() || of(Kind::GameStands).is_empty() || !walks(Kind::Hers, false) || !walks(Kind::Hers, true) || !walks(Kind::Game, false) || !walks(Kind::Game, true) {
             return None;
@@ -290,9 +427,9 @@ impl Loco {
         }
         let playing = calm[0];
         Some(Self {
-            steps, clips, calm, gestures, bind: b, has, hinge, started: false,
+            steps, clips, calm, gestures, named, wish: None, asked: false, bind: b, has, hinge, started: false,
             speed: Soft::NEW, tempo: Soft::NEW, moving: Soft::NEW, running: Soft::NEW, like_run: Soft::NEW, off: [Soft::NEW; 3], phase: 0.0, weight: 0.0, arms: 1.0,
-            odd: Soft::NEW, lower: 0.0, shown_w: 0.0, extra: 0.0, slip: 0.0, slope: Soft::NEW, stance: Soft::NEW, playing, time: 0.0, clock: 0.0, still: 0.0, next: 6.0, rest: None, shown: None, dice: 0x2F6E_2B1D, last: [0; 2],
+            odd: Soft::NEW, lower: 0.0, shown_w: 0.0, extra: 0.0, slip: 0.0, slope: Soft::NEW, stance: Soft::NEW, playing, time: 0.0, clock: 0.0, still: 0.0, next: 6.0, rest: None, shown: None, walked: None, dice: 0x2F6E_2B1D, last: [0; 2], tipsy: Tipsy::NEW,
         })
     }
 
@@ -305,6 +442,23 @@ impl Loco {
         self.rest = None;
         self.still = 0.0;
         self.next = 6.0;
+    }
+
+    /// The gestures by name, and the face to each.
+    pub fn gestures(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.named.iter().map(|n| (n.1.as_str(), n.2.as_str()))
+    }
+
+    /// Asks for a gesture (its place in [`Self::gestures`]). She makes it once she stands still with free hands,
+    /// if that is within four seconds (the game may be at an idle of its own).
+    pub fn play(&mut self, nth: usize) {
+        self.wish = self.named.get(nth).map(|n| (n.0, 4.0));
+    }
+
+    /// The gesture she is making, and whether it was asked for.
+    pub fn making(&self) -> Option<(usize, bool)> {
+        let i = self.named.iter().position(|n| n.0 == self.playing)?;
+        (self.weight > 0.5).then_some((i, self.asked))
     }
 
     /// How much of her is on screen right now, 0 to 1 (after the layer's own fading).
@@ -337,6 +491,7 @@ impl Loco {
         }
         // (A long frame is a hitch: go on from here, not through it.)
         let dt = input.dt.clamp(0.0, 0.1);
+        self.tipsy.step(input.drunk, dt);
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         let mut v = [finite(input.velocity[0]), finite(input.velocity[1])];
         let up = finite(input.velocity[2]);
@@ -416,10 +571,14 @@ impl Loco {
         }
         let tempo = self.tempo.step([along], 0.4, dt)[0];
         let hers = self.gait(Kind::Hers, tempo, run);
-        let stands = self.standing(dt, moving, turning, apart[1], input.arms, along);
         let walks = self.stride_frame(&hers, self.phase);
+        let stands = self.standing(dt, moving, turning, apart[1], input.arms, along, &walks);
         let normal_now = outside(&blend(&base, &normal, moving).turn);
-        let mut style = outside(&blend(&stands, &walks, moving).turn);
+        // (What is left of the last passage dies away over the walk too: arms that were up come down as she goes.)
+        let together = self.leading(stands, blend(&stands, &walks, moving), dt);
+        let mut style = outside(&together.turn);
+        let stands = Frame { hips: together.hips, ..stands };
+        self.walked = Some(walks);
         // Hips: how far hers are from the game's, each seen the way its clips are.
         let mut hips = mix3(sub(stands.hips, [0.0, 0.0, base.hips[2]]), sub(walks.hips, normal.hips), moving);
 
@@ -477,14 +636,24 @@ impl Loco {
         }
         let odd = self.odd.step([odd.max(astray)], 0.16, dt)[0].clamp(0.0, 1.0);
         self.started = true;
-        self.weight = slew(self.weight, unit_range(input.weight), dt);
+        // How far her arms are from the game's, radians.
+        let (from, to) = (within(&core::array::from_fn(|i| g[i].q)), within(&style));
+        let far = [8, 9, 12, 13].iter().map(|&i| length(log(mul(to[i], conj(from[i]))))).fold(0.0, f32::max);
+        let longer = if input.hurry { 0.0 } else { FURTHER * far };
+        let (come, go) = ((FADE_IN + longer).min(LONGEST), (FADE_OUT + longer).min(LONGEST));
+        self.weight = slew(self.weight, unit_range(input.weight), dt, come, go);
         // (One of them at a time: both together would throw the hands across twice as fast.)
         if unit_range(input.weight) >= self.weight || self.weight <= 0.0 {
-            self.arms = slew(self.arms, unit_range(input.arms), dt);
+            self.arms = slew(self.arms, unit_range(input.arms), dt, come, go.min(HANDS_BACK));
         }
         let all = smooth(self.weight) * if odd > 0.995 { 0.0 } else { 1.0 - odd };
         if !(all > 0.0) {
             (self.lower, self.shown_w) = (0.0, 0.0);
+            if self.weight <= 0.0 && self.gesturing() {
+                // Nobody saw the end of it: she comes back standing, not in the middle of it.
+                self.stand(self.calm[0]);
+                (self.rest, self.shown, self.asked) = (None, None, false);
+            }
             return;
         }
         let arms = smooth(self.arms);
@@ -493,7 +662,6 @@ impl Loco {
 
         // ---- build it
         let mut o = g;
-        let (from, to) = (within(&core::array::from_fn(|i| g[i].q)), within(&style));
         let q = outside(&core::array::from_fn(|i| nlerp(from[i], to[i], w)));
         for i in 0..UPPER {
             o[i].q = q[i];
@@ -501,6 +669,10 @@ impl Loco {
         let cap = [0.09, 0.09, 0.07];
         let hips: V3 = core::array::from_fn(|i| hips[i] / sqrt(1.0 + (hips[i] / cap[i]) * (hips[i] / cap[i])) * w);
         o[0].t = add(g[0].t, hips);
+        if self.tipsy.level > 0.0 {
+            let s = self.tipsy.sway(moving, run);
+            self.stagger(&mut o, &s, all * mix(0.5, 1.0, arms));
+        }
         // Down at once, for the feet must be reached, but up again only slowly: a leg that leaves the ground
         // would let go of the hips from one frame to the next.
         self.lower *= exp(-dt / 0.45) * if w < self.shown_w { w / self.shown_w } else { 1.0 };
@@ -666,32 +838,42 @@ impl Loco {
         self.dice >> 8
     }
 
-    /// Goes over to another passage; what they differ by dies away over `over` seconds.
-    fn go_to(&mut self, clip: usize, over: f32, step: f32) {
+    fn gesturing(&self) -> bool {
+        matches!(self.clips[self.playing].kind, Kind::Gesture | Kind::Wish)
+    }
+
+    /// Goes over to another passage; what they differ by dies away over `over` seconds and more for a longer way.
+    /// `walks`: the walk's pose now and how much of it shows.
+    fn go_to(&mut self, clip: usize, over: f32, step: f32, walks: (&Frame, f32)) {
         self.stand(clip);
         // (Already this frame's step into it, as what is left of the last one will be.)
         self.time = step;
         let Some((now, was, dt)) = self.shown else { return };
-        let to = self.clips[clip].frames[0];
-        let to2 = self.clips[clip].frames[1];
+        let to = Frame { hips: self.clips[clip].frames[0].hips, ..blend(&self.clips[clip].frames[0], walks.0, walks.1) };
+        let to2 = Frame { hips: self.clips[clip].frames[1].hips, ..blend(&self.clips[clip].frames[1], walks.0, walks.1) };
+        let went = self.walked.unwrap_or(*walks.0);
         let rate = |a: V3, b: V3| if dt > 1.0e-4 { clamp_len(scale(sub(a, b), 1.0 / dt), 1.5) } else { [0.0; 3] };
         let mut r = Rest { at: 0.0, over, hips: [[0.0; 3]; 2], turn: [[[0.0; 3]; 2]; UPPER] };
         r.hips = [sub(now.hips, to.hips), sub(rate(now.hips, was.hips), scale(sub(to2.hips, to.hips), 30.0))];
         for i in 0..UPPER {
             let d = log(mul(now.turn[i], conj(to.turn[i])));
-            let v = sub(rate(log(mul(now.turn[i], conj(was.turn[i]))), [0.0; 3]), scale(log(mul(to2.turn[i], conj(to.turn[i]))), 30.0));
+            // (The walk goes on meanwhile: its own movement is not what is left over.)
+            let walk = scale(rate(log(mul(walks.0.turn[i], conj(went.turn[i]))), [0.0; 3]), walks.1);
+            let v = sub(sub(rate(log(mul(now.turn[i], conj(was.turn[i]))), [0.0; 3]), walk), scale(log(mul(to2.turn[i], conj(to.turn[i]))), 30.0));
             r.turn[i] = [d, v];
         }
-        // A big change (arms folded, hands on the hips) takes longer.
+        // A big change (arms folded, hands over her head) takes longer.
         let far = [8, 9, 12, 13].iter().map(|&i| length(r.turn[i][0])).fold(0.0, f32::max);
-        r.over = over * (0.8 + 0.45 * far.min(2.0));
+        r.over = over + LEAD_FURTHER * far.min(2.6);
         for t in r.turn.iter_mut() {
             t[1] = clamp_len(t[1], 2.0);
         }
         self.rest = Some(r);
     }
 
-    fn standing(&mut self, dt: f32, moving: f32, turning: f32, lift: f32, arms: f32, along: f32) -> Frame {
+    #[allow(clippy::too_many_arguments)]
+    fn standing(&mut self, dt: f32, moving: f32, turning: f32, lift: f32, arms: f32, along: f32, walks: &Frame) -> Frame {
+        let walks = (walks, moving);
         self.clock += dt;
         if self.clock > 100.0 {
             self.clock -= 100.0;
@@ -699,10 +881,31 @@ impl Loco {
         self.time += dt;
         let quiet = along < 0.12 && moving < 0.05 && turning.abs() < 0.25 && lift.abs() < 0.05;
         self.still = if quiet { self.still + dt } else { 0.0 };
-        let gesture = self.clips[self.playing].kind == Kind::Gesture;
+        let gesture = self.gesturing();
+        if let Some((clip, left)) = self.wish {
+            // From one gesture to another by way of standing: straight across, her hands would go through her.
+            let free = !gesture && self.rest.is_none_or(|r| r.at > 0.7 * r.over);
+            if quiet && arms > 0.9 && self.weight > 0.6 && !free {
+                if gesture {
+                    let calm = self.calm[0];
+                    self.go_to(calm, LEAD_FAST, dt, walks);
+                    self.asked = false;
+                }
+                return self.passage();
+            }
+            if quiet && arms > 0.9 && self.weight > 0.6 {
+                self.wish = None;
+                self.next = self.still + 20.0;
+                self.go_to(clip, LEAD, dt, walks);
+                self.asked = true;
+                return self.passage();
+            }
+            self.wish = (left > dt).then_some((clip, left - dt));
+        }
         if gesture && (!quiet || !(arms > 0.9)) {
             let calm = self.calm[0];
-            self.go_to(calm, LEAD_FAST, dt);
+            self.go_to(calm, LEAD_FAST, dt, walks);
+            self.asked = false;
             self.next = 5.0;
         } else if moving > 0.97 && self.playing == self.calm[0] {
             // Nobody sees it: wait at the start.
@@ -722,12 +925,24 @@ impl Loco {
             if due && !gesture {
                 self.next = self.still + end + 14.0 + (self.roll() % 1000) as f32 * 0.012;
             }
-            self.go_to(to, LEAD, dt);
+            self.go_to(to, LEAD, dt, walks);
+            self.asked = false;
         }
+        self.passage()
+    }
+
+    /// This moment of the passage that plays.
+    fn passage(&self) -> Frame {
         let c = &self.clips[self.playing];
         let at = (self.time * 30.0).clamp(0.0, (c.frames.len() - 1) as f32 - 0.001);
         let k = at as usize;
-        let mut f = blend(&c.frames[k], &c.frames[k + 1], at - k as f32);
+        blend(&c.frames[k], &c.frames[k + 1], at - k as f32)
+    }
+
+    /// The pose of standing and walking together, and on it what is left of the passage before. (The hips are the
+    /// standing ones: their place is mixed elsewhere.)
+    fn leading(&mut self, stands: Frame, together: Frame, dt: f32) -> Frame {
+        let mut f = Frame { hips: stands.hips, ..together };
         if let Some(r) = &mut self.rest {
             r.at += dt;
             if r.at >= r.over {
@@ -749,6 +964,30 @@ impl Loco {
     }
 
     // ---------------------------------------------------------------------------------- the skeleton
+
+    /// Tipsy: turns the upper body and shifts the hips, `w` (0 to 1) of it. Legs and hands are solved after this.
+    fn stagger(&self, o: &mut [Pose; COUNT], s: &Sway, w: f32) {
+        o[0].t = add(o[0].t, scale(s.hips, w));
+        // An arm that hangs swings behind; one that does something (a hand at her mouth, on her hip) stays with her.
+        let hangs = ARMS.map(|c| {
+            let rest = sub(self.bind[c + 3].t, self.bind[c + 2].t);
+            let fore = unit(rotate(mul(o[c + 2].q, conj(self.bind[c + 2].q)), rest)).unwrap_or([0.0; 3]);
+            ramp(-fore[2], 0.35, 0.85)
+        });
+        let [hips, chest, head] = s.turn;
+        for (i, p) in o.iter_mut().enumerate().take(UPPER) {
+            let (k, side) = if i < ARMS[1] { (0, -1.0) } else { (1, 1.0) };
+            let e = match i {
+                0..=4 => mix3(hips, chest, i as f32 * 0.25),
+                5 => mix3(chest, head, 0.5),
+                6 => head,
+                // The shoulders drop, and a little forward.
+                _ if i == ARMS[k] => add(chest, scale([0.0, 3.5 * side, 1.5 * side], s.slack * RAD)),
+                _ => add(mix3(chest, s.arms, hangs[k]), [0.0, -side * s.out * hangs[k], 0.0]),
+            };
+            p.q = normalize(mul(turn(scale(e, w)), p.q));
+        }
+    }
 
     /// Puts bone `i` where its parent carries it.
     fn attach(&self, g: &[Pose; COUNT], o: &mut [Pose; COUNT], i: usize, w: f32) {
@@ -884,7 +1123,12 @@ impl Loco {
             let d = sub(p, hip);
             let up = ramp(d[2], -0.35, -0.05) * (1.0 - ramp(d[2], 0.10, 0.25));
             let deep = 1.0 - ramp(d[1].abs(), 0.04, 0.17);
-            let depth = CLEAR * deep * up - d[0] * out;
+            // (A hand in front of her and across her middle, arms folded, is far on the wrong side of this hip. That counts
+            // little by little as it comes down to the hips, and not at all well beyond her middle, or the arm would be
+            // thrown out from one frame to the next.)
+            let aside = d[0] * out;
+            let across = ramp(d[1], 0.0, 0.05) * ramp(-aside, 0.09, 0.12);
+            let depth = (CLEAR * deep * up - aside * mix(1.0, ramp(deep * up, 0.0, 0.3), across)) * mix(1.0, ramp(aside, -0.19, -0.09), across);
             need = need.max(soft_plus(depth * if deep * up > 0.0 { 1.0 } else { 0.0 } - (1.0 - deep * up) * 0.05, 0.02));
         }
         let arm = length(sub(hand, o[u].t)).max(0.2);
@@ -944,8 +1188,8 @@ fn smooth(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) }
 /// 0 below `a`, 1 above `b`, smooth between.
 fn ramp(x: f32, a: f32, b: f32) -> f32 { smooth((x - a) / (b - a)) }
 fn unit_range(x: f32) -> f32 { if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 } }
-fn slew(x: f32, to: f32, dt: f32) -> f32 {
-    if to > x { (x + dt / FADE_IN).min(to) } else { (x - dt / FADE_OUT).max(to) }
+fn slew(x: f32, to: f32, dt: f32, come: f32, go: f32) -> f32 {
+    if to > x { (x + dt / come).min(to) } else { (x - dt / go).max(to) }
 }
 fn soft_plus(x: f32, k: f32) -> f32 { 0.5 * (x + sqrt(x * x + k * k)) }
 fn add(a: V3, b: V3) -> V3 { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }

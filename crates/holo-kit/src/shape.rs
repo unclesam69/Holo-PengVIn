@@ -202,13 +202,32 @@ fn known(model: u64, spans: &Spans, done: bool) {
             None => all.push(Known { model, done, field: None }),
         }
     }
-    let spans: Vec<[[f32; 2]; LAYERS]> = spans.iter().map(|s| s.map(|p| if p[1] > NONE { p } else { [f32::NAN; 2] })).collect();
+    let spans: Vec<[[f32; 2]; LAYERS]> = spans.iter().map(|s| filled(s.map(|p| if p[1] > NONE { p } else { [f32::NAN; 2] }))).collect();
     std::thread::spawn(move || {
         let field = Field::new(&spans, ACROSS, CELL, FROM).map(Arc::new);
         for k in KNOWN.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter(|k| k.model == model && k.done == done) {
             k.field.clone_from(&field);
         }
     });
+}
+
+/// A vehicle is made of shells: under a scooter's panels there is room, and a tail that got in there stayed. So
+/// what is hollow, or has less than this between one piece and the next, counts as solid.
+const HOLLOW: f32 = 0.30;
+
+fn filled(mut s: [[f32; 2]; LAYERS]) -> [[f32; 2]; LAYERS] {
+    s.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut out = [[f32::NAN; 2]; LAYERS];
+    let mut n = 0;
+    for p in s.into_iter().filter(|p| p[0].is_finite() && p[1].is_finite()) {
+        if n > 0 && p[0] - out[n - 1][1] < HOLLOW {
+            out[n - 1][1] = out[n - 1][1].max(p[1]);
+        } else {
+            out[n] = p;
+            n += 1;
+        }
+    }
+    out
 }
 
 /// What she sits astride now (0: nothing), every frame.
@@ -222,4 +241,39 @@ fn write(name: &str, spans: &Spans) {
     let Some(d) = crate::glue::data_dir() else { return };
     let line = |t: &[[f32; 2]; LAYERS]| t.iter().map(|p| format!("{:.3} {:.3}", p[1], p[0])).collect::<Vec<_>>().join(" ");
     let _ = std::fs::write(d.join(name), spans.iter().map(line).collect::<Vec<_>>().join("\n"));
+}
+/// Whether nothing is over someone's head but the sky (as far as 30 m).
+pub fn open_sky(host: &Host, ped: [u64; 2]) -> bool {
+    let e = engine::entity_from_script_handle(ped);
+    if e == 0 {
+        return false;
+    }
+    // SAFETY: the game just resolved the handle to a live entity.
+    let at = unsafe { engine::position(e) };
+    let cells = |up: f32| [at.x.to_bits() as u64 | (at.y.to_bits() as u64) << 32, (at.z + up).to_bits() as u64];
+    let (a, b) = (cells(1.1), cells(30.0));
+    // SAFETY: on the script thread; two places, flags (the world), an entity to leave out and a number.
+    let Some([id]) = (unsafe { host.natives().call::<1>(PROBE, &[a[0], a[1], b[0], b[1], 1, 0, 0, 7]) }) else { return true };
+    #[repr(align(16))]
+    struct Out([u64; 2]);
+    let mut o = [(); 4].map(|()| Out([0; 2]));
+    let p: Vec<u64> = o.iter_mut().map(|o| o.0.as_mut_ptr() as u64).collect();
+    // SAFETY: as above; four places for the answers.
+    let done = unsafe { host.natives().call::<1>(RESULT, &[id & 0xffff_ffff, p[0], p[1], p[2], p[3], 0]) }.map_or(0, |r| r[0] & 0xffff_ffff);
+    done != 2 || o[0].0[0] & 0xff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hollows_are_filled_and_the_room_under_handlebars_is_not() {
+        let no = [f32::NAN; 2];
+        // Out of order: a seat over a floor pan 20 cm lower, handlebars half a metre above.
+        let s = filled([[0.90, 0.95], [0.30, 0.40], no, [0.05, 0.10], no]);
+        assert_eq!((s[0], s[1]), ([0.05, 0.40], [0.90, 0.95]));
+        assert!(s[2..].iter().all(|p| p[0].is_nan()));
+        assert!(filled([no; LAYERS]).iter().all(|p| p[0].is_nan()));
+    }
 }

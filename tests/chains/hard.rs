@@ -9,7 +9,7 @@
 use super::*;
 
 #[derive(Clone)]
-pub struct In { dt: f32, moved: V3, yaw: f32, anchors: Vec<Rigid>, caps: Vec<Capsule>, thighs: Option<[(V3, V3); 2]>, calm: f32, ride: f32, mood: Mood, seat: bool, reset: bool }
+pub struct In { dt: f32, moved: V3, yaw: f32, anchors: Vec<Rigid>, caps: Vec<Capsule>, thighs: Option<[(V3, V3); 2]>, calm: f32, ride: f32, mood: Mood, seat: bool, reset: bool, feel: Feel }
 #[derive(Default, Clone, Copy)]
 struct Seen { gap: f32, root: f32, moved: Top, turn: Top, twist: Top, bend: Top, bad: usize }
 /// The largest value and the kind of chain it was seen on.
@@ -38,7 +38,7 @@ fn inputs(rec: &[Snap], ts: &[f64]) -> Vec<In> {
             yaw = (y - yaw_of(l)).sin().atan2((y - yaw_of(l)).cos()) as f32; dt = (t - t0) as f32;
         }
         last = Some((now.clone(), t));
-        In { dt, moved, yaw, thighs: Some(thighs(&now)), anchors: a, caps, calm: 0.0, ride: 0.0, mood: Mood::Usual, seat: false, reset: false }
+        In { dt, moved, yaw, thighs: Some(thighs(&now)), anchors: a, caps, calm: 0.0, ride: 0.0, mood: Mood::Usual, seat: false, reset: false, feel: Feel::default() }
     }).collect()
 }
 fn new(defs: &[ChainDef]) -> Solver { Solver::new(defs.to_vec()) }
@@ -74,7 +74,7 @@ fn tape(pieces: usize, size: f32) -> Vec<u8> {
 fn taped(defs: &[ChainDef], size: f32) -> Solver { let mut s = new(defs); let t = Tails::read(&tape(8, size)); assert!(t.is_some()); s.tails(t); s }
 fn frame(s: &mut Solver, i: &In) {
     if i.reset { s.reset(); }
-    s.step(&Frame { dt: i.dt, moved: i.moved, yaw: i.yaw, anchors: &i.anchors, capsules: &i.caps, thighs: i.thighs, calm: i.calm, ride: i.ride, mood: i.mood, down: [0.0, 0.0, -1.0], seat: i.seat.then(|| (box_seat(), Rigid { q: [0.0, 0.0, 0.0, 1.0], t: [0.0, -0.2, 0.3] })) });
+    s.step(&Frame { dt: i.dt, moved: i.moved, yaw: i.yaw, anchors: &i.anchors, capsules: &i.caps, thighs: i.thighs, calm: i.calm, ride: i.ride, mood: i.mood, down: [0.0, 0.0, -1.0], seat: i.seat.then(|| (box_seat(), Rigid { q: [0.0, 0.0, 0.0, 1.0], t: [0.0, -0.2, 0.3] })), feel: i.feel });
 }
 /// Drives `s`; statistics from frame `from` on. `good`: the anchors the game really has (the ones
 /// passed may be spoilt).
@@ -126,13 +126,105 @@ fn bind_capsules() -> (Vec<Capsule>, [(V3, V3); 2]) {
         c([0.0, -0.03, 0.69], [0.0, -0.03, 0.69], 0.105), c(t, k, 0.075), c(k, f, 0.055), c(m(t), m(k), 0.075), c(m(k), m(f), 0.055)], [(t, k), (m(t), m(k))])
 }
 
+/// Where every point of tail and skirt is drawn, frame by frame. `down`: the world's, in her own axes.
+fn film(defs: &[ChainDef], frames: usize, at: &dyn Fn(usize) -> (In, V3)) -> Vec<Vec<(Kind, Vec<V3>)>> {
+    let mut s = taped(defs, 0.5);
+    (0..frames).map(|n| {
+        let (i, down) = at(n);
+        s.step(&Frame { dt: i.dt, moved: i.moved, yaw: i.yaw, anchors: &i.anchors, capsules: &i.caps, thighs: i.thighs, calm: i.calm, ride: i.ride, mood: i.mood, down, seat: None, feel: i.feel });
+        defs.iter().enumerate().filter(|d| matches!(d.1.kind, Kind::Tail | Kind::Cloth)).map(|(c, d)| {
+            let a = i.anchors[d.anchor]; let n = d.points.len();
+            (d.kind, (0..n).map(|k| ap(&s.delta(c, k.min(n - 2)), ap(&a, d.points[k]))).collect())
+        }).collect()
+    }).collect()
+}
+/// In a car, in numbers: what may be seen of it, and how far off its place anything goes. `BAD` where that is too much.
+fn cars(defs: &[ChainDef], stands: &In, drives: &dyn Fn(&mut In)) {
+    const DT: f32 = 1.0 / 60.0; const Z: V3 = [0.0, 0.0, -1.0];
+    let check = |name: &str, what: f32, most: f32, unit: &str| println!("car: {name:58} {what:7.1} {unit}, at most {most:.1} {}", if what <= most { "ok" } else { "BAD" });
+    // Pelvis back (degrees), thighs up, shins down: as in a saloon, a low sports car, a truck (recorded).
+    for (seat, back, thigh, shin) in [("saloon", 42f32, -3f32, 31f32), ("sports car", 78.0, 10.0, 30.0), ("truck", 35.0, 2.0, 78.0)] {
+        let sit = |back: f32| {
+            let mut i = stands.clone(); drives(&mut i); (i.dt, i.moved, i.yaw) = (DT, [0.0; 3], 0.0);
+            let hip = stands.thighs.map(|t| mul(add(t[0].0, t[1].0), 0.5)).unwrap();
+            let lean = |p: V3| add(hip, rot(axis([1.0, 0.0, 0.0], back), sub(p, hip)));
+            let (t, s) = (thigh.to_radians(), shin.to_radians());
+            let leg = |p: V3| { let d = hip[2] - p[2]; let a = d.min(0.42); let b = (d - 0.42).max(0.0); [p[0], hip[1] + a * t.cos() + b * s.cos(), hip[2] + a * t.sin() - b * s.sin()] };
+            let place = |p: V3| if p[2] > hip[2] { lean(p) } else { leg(p) };
+            (i.anchors, i.caps) = (stands.anchors.clone(), stands.caps.clone());
+            for a in &mut i.anchors { a.t = lean(a.t); a.q = qm(axis([1.0, 0.0, 0.0], back), a.q); }
+            for c in &mut i.caps { c.a = place(c.a); c.b = place(c.b); }
+            i.thighs = stands.thighs.map(|t| t.map(|l| (l.0, leg(l.1))));
+            (i, hip)
+        };
+        let (car, hip) = sit(back);
+        let of = |f: &[(Kind, Vec<V3>)], k: Kind| f.iter().filter(|c| c.0 == k).flat_map(|c| c.1.clone()).collect::<Vec<V3>>();
+        let off = |a: &[(Kind, Vec<V3>)], b: &[(Kind, Vec<V3>)], k: Kind| of(a, k).iter().zip(&of(b, k)).map(|(p, q)| len(sub(*p, *q)) * 100.0).fold(0.0, f32::max);
+        let stir = |f: &[Vec<(Kind, Vec<V3>)>], k: Kind| f.windows(2).map(|w| off(&w[0], &w[1], k) * 10.0).fold(0.0, f32::max);
+        let still = film(defs, 900, &|_| (car.clone(), Z)); let end = still.last().unwrap();
+        for (k, kind, most) in [(Kind::Tail, "tail", 4.0), (Kind::Cloth, "skirt", 0.5)] { check(&format!("{seat}: {kind} at rest, movement a frame"), stir(&still[600..], k), most, "mm"); }
+        // What could be seen from outside: under her feet, through the seat, out of the door.
+        let floor = car.caps.iter().filter(|c| c.r > 0.0).map(|c| c.a[2].min(c.b[2]) - c.r).fold(f32::MAX, f32::min);
+        let knee = car.thighs.unwrap()[0].1; let under = |s: f32| hip[2] - 0.115 + (knee[2] - 0.09 - hip[2] + 0.115) * (s / (knee[1] - hip[1])).clamp(0.0, 1.0);
+        for (k, kind) in [(Kind::Tail, "tail"), (Kind::Cloth, "skirt")] {
+            let p: Vec<V3> = still[600..].iter().flat_map(|f| of(f, k)).collect();
+            check(&format!("{seat}: {kind} below her feet"), p.iter().map(|p| (floor - p[2]) * 100.0).fold(-99.0, f32::max), 1.0, "cm");
+            check(&format!("{seat}: {kind} through the seat"), p.iter().filter(|p| p[1] - hip[1] < knee[1] - hip[1] - 0.10).map(|p| (under(p[1] - hip[1]) - p[2]) * 100.0).fold(-99.0, f32::max), 3.0, "cm");
+            check(&format!("{seat}: {kind} to the door's side"), p.iter().map(|p| -(p[0] - hip[0]) * 100.0).fold(-99.0, f32::max), 31.0, "cm");
+            check(&format!("{seat}: {kind} to the middle"), p.iter().map(|p| (p[0] - hip[0]) * 100.0).fold(-99.0, f32::max), 34.0, "cm");
+        }
+        let with = |change: &dyn Fn(usize, &mut In)| film(defs, 900, &|n| { let mut i = car.clone(); change(n, &mut i); (i, Z) });
+        let fast = with(&|_, i| i.moved = [0.0, 40.0 * DT, 0.0]);
+        check(&format!("{seat}: tail at 40 m/s, off its place"), off(fast.last().unwrap(), end, Kind::Tail), 5.0, "cm");
+        check(&format!("{seat}: skirt at 40 m/s, off its place"), off(fast.last().unwrap(), end, Kind::Cloth), 1.0, "cm");
+        for way in [1.5f32, -1.5] {
+            let bend = with(&|n, i| { i.moved = [0.0, 20.0 * DT, 0.0]; if (600..840).contains(&n) { i.yaw = way * DT } });
+            check(&format!("{seat}: tail in a bend, {way:+} rad/s"), off(&bend[838], end, Kind::Tail), 12.0, "cm");
+            check(&format!("{seat}: skirt in a bend, {way:+} rad/s"), off(&bend[838], end, Kind::Cloth), 5.0, "cm");
+        }
+        let crash = with(&|n, i| i.moved = [0.0, (20.0 - (n.saturating_sub(700) as f32 * 5.0).min(20.0)) * DT, 0.0]);
+        check(&format!("{seat}: tail in a crash, off its place"), crash[700..760].iter().map(|f| off(f, end, Kind::Tail)).fold(0.0, f32::max), 12.0, "cm");
+        check(&format!("{seat}: tail 2 s after it"), off(&crash[820], end, Kind::Tail), 5.0, "cm");
+        let nose = film(defs, 900, &|n| (car.clone(), if n > 700 { [0.0, 1.0, 0.0] } else { Z }));
+        check(&format!("{seat}: skirt with the nose straight down"), off(&nose[890], end, Kind::Cloth), 1.0, "cm");
+        // Getting in: a second and a half of sitting down; and out again.
+        let ease = |u: f32| u * u * (3.0 - 2.0 * u); let up = stands.clone();
+        let way = film(defs, 1200, &|n| {
+            let u = if n < 60 { 0.0 } else if n < 780 { ((n - 60) as f32 / 90.0).min(1.0) } else { 1.0 - ((n - 780) as f32 / 90.0).min(1.0) };
+            let u = ease(u); let mut i = car.clone();
+            let m = |a: V3, b: V3| add(mul(a, 1.0 - u), mul(b, u));
+            for (a, b) in i.anchors.iter_mut().zip(&up.anchors) { a.t = m(b.t, a.t); a.q = nlerp(b.q, a.q, u); }
+            for (a, b) in i.caps.iter_mut().zip(&up.caps) { a.a = m(b.a, a.a); a.b = m(b.b, a.b); }
+            i.thighs = Some(std::array::from_fn(|k| (m(up.thighs.unwrap()[k].0, car.thighs.unwrap()[k].0), m(up.thighs.unwrap()[k].1, car.thighs.unwrap()[k].1))));
+            if n < 40 || n > 840 { (i.feel.aboard, i.feel.grounded, i.calm) = (None, true, 0.0) }
+            (i, Z)
+        });
+        if std::env::var("LOOK").is_ok() { for n in 61..1200 { let mut m = (0.0, 0, 0); for (c, (p, q)) in way[n].iter().zip(&way[n - 1]).enumerate() { if p.0 == Kind::Cloth { for (k, (a, b)) in p.1.iter().zip(&q.1).enumerate() { let d = len(sub(*a, *b)) * 1e3; if d > m.0 { m = (d, c, k); } } } } if m.0 > 35.0 { let p = &way[n][m.1].1; println!("  {seat} frame {n}: {:.0} mm, column {} point {}: {:?}", m.0, m.1, m.2, p.iter().map(|p| sub(*p, hip).map(|v| (v * 100.0).round() as i32)).collect::<Vec<_>>()); } } }
+        // No joint of the tail folded back on the way (the pieces' directions, degrees).
+        let fold = way.iter().flat_map(|f| f.iter().filter(|c| c.0 == Kind::Tail).flat_map(|c| c.1.windows(3).map(|w| { let (a, b) = (sub(w[1], w[0]), sub(w[2], w[1])); (dot(a, b) / (len(a) * len(b)).max(1e-9)).clamp(-1.0, 1.0).acos().to_degrees() }).collect::<Vec<f32>>())).fold(0.0, f32::max);
+        check(&format!("{seat}: sharpest bend of the tail, getting in and out"), fold, 60.0, "deg");
+        check(&format!("{seat}: tail while getting in, a frame"), stir(&way[60..700], Kind::Tail), 120.0, "mm");
+        check(&format!("{seat}: skirt while getting in, a frame"), stir(&way[60..700], Kind::Cloth), 105.0, "mm");
+        check(&format!("{seat}: tail while getting out, a frame"), stir(&way[780..], Kind::Tail), 120.0, "mm");
+        check(&format!("{seat}: skirt while getting out, a frame"), stir(&way[780..], Kind::Cloth), 110.0, "mm");
+        check(&format!("{seat}: tail in place 1.5 s after sitting down"), off(&way[240], &way[700], Kind::Tail), 8.0, "cm");
+        // By the time she is nearly up it hangs behind her again.
+        let bent = (780..1200).find(|&n| { let u = ease(1.0 - ((n - 780) as f32 / 90.0).min(1.0)); let k = add(mul(up.thighs.unwrap()[0].1, 1.0 - u), mul(car.thighs.unwrap()[0].1, u)); let d = sub(k, up.thighs.unwrap()[0].0); -d[2] / len(d) > 0.85 }).unwrap();
+        let back = of(&way[bent + 6], Kind::Cloth).iter().map(|p| p[1] - hip[1]).fold(9.0, f32::min);
+        if back < 9.0 { check(&format!("{seat}: skirt not behind her when she is nearly up"), (0.10 + back) * 100.0, 0.0, "cm"); }
+        // Her pelvis goes from far back to upright and back while she pulls away.
+        let lean = film(defs, 600, &|n| { let u = ((n as f32 - 300.0) / 30.0).clamp(0.0, 1.0) - ((n as f32 - 360.0) / 30.0).clamp(0.0, 1.0); (sit(back - 25.0 * ease(u)).0, Z) });
+        check(&format!("{seat}: skirt while she leans forward, a frame"), stir(&lean[290..], Kind::Cloth), 40.0, "mm");
+    }
+}
+
 pub fn hard(rec: &[Snap], rig: &[(String, ChainDef)], filter: &str) {
     let defs: Vec<ChainDef> = rig.iter().map(|d| d.1.clone()).collect();
     let want = |n: &str| filter.is_empty() || n.contains(filter);
     let sixty = |a: f64, b: f64| -> Vec<f64> { (0..((b - a) * 60.0) as usize).map(|i| a + i as f64 / 60.0).collect() };
     let game = |wall: f64| rec[rec.partition_point(|s| s.wall < wall).min(rec.len() - 1)].t;
     let run = (game(35.5), game(39.0)); // standing start, full run
-    let still = |dt: f32, a: Vec<Rigid>, caps: Vec<Capsule>, th| In { dt, moved: [0.0; 3], yaw: 0.0, anchors: a, caps, thighs: th, calm: 0.0, ride: 0.0, mood: Mood::Usual, seat: false, reset: false };
+    let still = |dt: f32, a: Vec<Rigid>, caps: Vec<Capsule>, th| In { dt, moved: [0.0; 3], yaw: 0.0, anchors: a, caps, thighs: th, calm: 0.0, ride: 0.0, mood: Mood::Usual, seat: false, reset: false, feel: Feel::default() };
     let kinds = [Kind::Hair, Kind::Tail, Kind::Ear, Kind::Cloth, Kind::Pouch];
 
     if want("rest") {
@@ -275,12 +367,78 @@ pub fn hard(rec: &[Snap], rig: &[(String, ChainDef)], filter: &str) {
             let (e, m) = f.at(p); println!("seat: at {p:?} {e:+.3} m away (about {d:+.2}), out is {m:.2?} (about {n:?}) {}", if (e - d).abs() < 0.03 && dot(m, n) > 0.8 { "ok" } else { "WRONG" });
         }
         let with = |name: &str, f: &dyn Fn(usize, &mut In)| { let mut v = base.clone(); for (n, i) in v.iter_mut().enumerate() { f(n, i) } say(name, drive(&mut taped(&defs, 0.5), &defs, &v, &|n| base[n].anchors.clone(), 0)); };
+        let all = |f: f32, p: f32, w: f32, to: V3| Feel { heard: [Some(to), Some([-to[0], to[1], 0.0])], flat: f, puff: p, wet: w, tipsy: 0.0, grounded: false, ..Feel::default() };
+        with("feel: everything at once", &|_, i| i.feel = all(1.0, 1.0, 1.0, [3.0, -2.0, 0.0]));
+        with("feel: on and off every frame", &|n, i| i.feel = if n % 2 == 0 { all(1.0, 1.0, 0.0, [0.0, -5.0, 0.0]) } else { Feel::default() });
+        with("feel: noises jump about", &|n, i| { let a = n as f32 * 2.4; i.feel = all(0.0, 0.0, 0.3, [9.0 * a.sin(), 9.0 * a.cos(), 1.0]); });
+        with("feel: not numbers", &|n, i| i.feel = all(f32::NAN, f32::INFINITY, -4.0, [f32::NAN, if n % 3 == 0 { f32::INFINITY } else { 0.0 }, 0.0]));
+        with("feel: tipsy", &|_, i| i.feel.tipsy = 1.0);
+        with("feel: tipsy on and off every frame", &|n, i| i.feel.tipsy = [0.0, 1.0, f32::NAN, 7.0][n % 4]);
+        with("feel: noise right on her", &|_, i| i.feel = all(0.5, 0.2, 0.5, [0.0; 3]));
+        // Over she goes, about her feet, by `by` radians round an axis on the ground.
+        let tip = |i: &mut In, by: f32, axis: V3| {
+            let (s, c) = (by * 0.5).sin_cos();
+            let m = Rigid { q: [axis[0] * s, axis[1] * s, axis[2] * s, c], t: [0.0, 0.0, 0.0] };
+            let at = |p: V3| { let mut q = ap(&m, [p[0], p[1], p[2] + 1.0]); q[2] -= 0.9; q };
+            for a in &mut i.anchors { a.t = at(a.t); a.q = qm(m.q, a.q); }
+            for c in &mut i.caps { c.a = at(c.a); c.b = at(c.b); }
+            if let Some(t) = &mut i.thighs { for l in t { *l = (at(l.0), at(l.1)); } }
+            i.mood = Mood::Limp;
+        };
+        let lying = |name: &str, f: &dyn Fn(usize, &mut In)| {
+            let mut v = base.clone(); for (n, i) in v.iter_mut().enumerate() { f(n, i) }
+            let good: Vec<_> = v.iter().map(|i| i.anchors.clone()).collect();
+            say(name, drive(&mut taped(&defs, 0.5), &defs, &v, &|n| good[n].clone(), 0));
+        };
+        for (name, axis) in [("on her back", [1.0, 0.0, 0.0]), ("on her face", [-1.0, 0.0, 0.0]), ("on her side", [0.0, 1.0, 0.0]), ("askew", [0.6, -0.8, 0.0])] {
+            lying(&format!("lies {name}"), &|n, i| tip(i, 1.571 * (n as f32 / 40.0).min(1.0), axis));
+        }
+        lying("lies: head down", &|n, i| tip(i, 2.9 * (n as f32 / 60.0).min(1.0), [1.0, 0.0, 0.0]));
+        lying("lies: down and up again every second", &|n, i| if n / 60 % 2 == 0 { tip(i, 1.571, [1.0, 0.0, 0.0]) });
+        lying("lies: on and off every frame", &|n, i| if n % 2 == 0 { tip(i, 1.571, [0.0, 1.0, 0.0]) });
+        lying("lies: limp on a bike", &|n, i| { tip(i, 1.2, [0.0, 1.0, 0.0]); i.ride = (n / 50 % 2) as f32; i.seat = true; });
+        // Sitting on the ground, her legs before her.
+        let sits = |i: &mut In| {
+            let Some(t) = i.thighs else { return };
+            let hip = mul(add(t[0].0, t[1].0), 0.5);
+            let bend = |p: V3| if p[2] < hip[2] { [p[0], hip[1] + hip[2] - p[2], hip[2] - 0.04 + 0.1 * (p[1] - hip[1])] } else { p };
+            for c in &mut i.caps { c.a = bend(c.a); c.b = bend(c.b); }
+            i.thighs = Some(t.map(|l| (l.0, bend(l.1))));
+            i.feel.grounded = true;
+        };
+        with("the ground comes and goes every frame", &|n, i| { if n % 3 == 0 { sits(i) } i.feel.grounded = n % 2 == 0; });
+        with("sits on the ground", &|_, i| sits(i));
+        with("sits down and gets up every 2 s", &|n, i| if n / 120 % 2 == 0 { sits(i) });
+        with("sits every other frame", &|n, i| if n % 2 == 0 { sits(i) });
+        // At the wheel: thighs level, shins down again, her body bent a little back.
+        let drives = |i: &mut In| {
+            let Some(t) = i.thighs else { return };
+            let hip = mul(add(t[0].0, t[1].0), 0.5);
+            let bend = |p: V3| { let s = hip[2] - p[2]; if s <= 0.0 { p } else if s < 0.42 { [p[0], hip[1] + s, hip[2] - 0.02] } else { [p[0], hip[1] + 0.42 + 0.7 * (s - 0.42), hip[2] - 0.02 - 0.7 * (s - 0.42)] } };
+            for c in &mut i.caps { c.a = bend(c.a); c.b = bend(c.b); }
+            i.thighs = Some(t.map(|l| (l.0, bend(l.1))));
+            (i.calm, i.feel.grounded, i.feel.aboard) = (1.0, false, Some([0.45, 0.0, 0.0]));
+        };
+        with("car: at the wheel", &|_, i| drives(i));
+        with("car: in and out every 2 s", &|n, i| if n / 120 % 2 == 0 { drives(i) });
+        with("car: in and out every frame", &|n, i| if n % 2 == 0 { drives(i) });
+        with("car: 45 m/s, braking to nothing and off again", &|n, i| { drives(i); i.moved = [0.0, if n / 90 % 2 == 0 { 45.0 } else { 0.0 } * i.dt, 0.0]; });
+        with("car: round corners, 1.5 rad/s", &|n, i| { drives(i); i.moved = [0.0, 20.0 * i.dt, 0.0]; i.yaw = if n / 120 % 2 == 0 { 1.5 } else { -1.5 } * i.dt; });
+        with("car: spins, 9 rad/s", &|_, i| { drives(i); i.yaw = 9.0 * i.dt; });
+        with("car: other side every frame", &|n, i| { drives(i); i.feel.aboard = Some([if n % 2 == 0 { 0.4 } else { -0.4 }, 0.0, 0.0]); });
+        with("car: which side is not a number", &|n, i| { drives(i); i.feel.aboard = Some(if n % 2 == 0 { [f32::NAN; 3] } else { [f32::INFINITY, 0.0, 0.0] }); });
+        with("car: no thighs known", &|n, i| { drives(i); if n % 3 == 0 { i.thighs = None } });
+        with("car: she dies at the wheel", &|n, i| { drives(i); if n > 100 { i.mood = Mood::Limp } });
+        with("car: stands in it", &|_, i| { i.calm = 1.0; i.feel.aboard = Some([0.0; 3]); });
+        with("car: from a bike into it and back", &|n, i| { drives(i); if n / 60 % 2 == 0 { (i.ride, i.seat, i.feel.aboard) = (1.0, true, None) } });
+        with("car: sits on the ground, then drives", &|n, i| if n / 90 % 2 == 0 { sits(i) } else { drives(i) });
+        cars(&defs, &base[0], &drives);
         with("seat: rides on it", &|_, i| { i.ride = 1.0; i.calm = 1.0; i.seat = true; });
         with("seat: comes and goes every frame", &|n, i| { i.ride = 1.0; i.calm = 1.0; i.seat = n % 2 == 0; });
         with("seat: on and off, 80 m/s", &|n, i| { i.ride = (n / 60 % 2) as f32; i.calm = i.ride; i.seat = true; i.moved = [0.0, 80.0 * i.dt, 0.0]; });
         // Standing still on it for a minute: does the tail come to rest?
         let p = &base[0]; let mut s = taped(&defs, 0.5); let mut last: Vec<V3> = vec![]; let mut most = [0f32; 6];
-        for n in 0..3600 { s.step(&Frame { dt: 1.0 / 60.0, moved: [0.0; 3], yaw: 0.0, anchors: &p.anchors, capsules: &p.caps, thighs: p.thighs, calm: 1.0, ride: 1.0, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: Some((f, Rigid { q: [0.0, 0.0, 0.0, 1.0], t: [0.0, -0.2, 0.3] })) });
+        for n in 0..3600 { s.step(&Frame { dt: 1.0 / 60.0, moved: [0.0; 3], yaw: 0.0, anchors: &p.anchors, capsules: &p.caps, thighs: p.thighs, calm: 1.0, ride: 1.0, mood: Mood::Usual, down: [0.0, 0.0, -1.0], seat: Some((f, Rigid { q: [0.0, 0.0, 0.0, 1.0], t: [0.0, -0.2, 0.3] })), feel: Feel::default() });
             let c = defs.iter().position(|d| d.kind == Kind::Tail).unwrap(); let x: Vec<V3> = (0..8).map(|k| ap(&s.delta(c, k), ap(&p.anchors[0], defs[c].points[k + 1]))).collect();
             if !last.is_empty() { let m = x.iter().zip(&last).map(|(a, b)| len(sub(*a, *b)) * 1e3).fold(0.0, f32::max); let k = n / 600; most[k] = most[k].max(m); } last = x; }
         println!("seat: standing still, most movement of the tail per frame in each 10 s, mm: {most:.2?}");

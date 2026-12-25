@@ -12,13 +12,16 @@ Everything comes from the owner's own files, nothing is in here:
 Layout (little endian): "HLOC", u16 version (1), u16 bones, u16 clips, u16 steps per stride; per bone
 its name's joaat (u32); per clip: u8 kind (0 her gait, 1 the game's gait, 2 calm standing, 3 a gesture,
 4 the game's standing, one per foot in front; 16 more for a run), u8 strides, u16 frames, f32 speed (m/s), f32 stride (m), f32 length (s); then
-its frames. A frame: the hips' place, 3 x i16 (/16384 m), relative to the middle of the feet when
+its frames. Kind 5 is a gesture she makes only when asked to. After the last clip, for every gesture (3 and 5) in
+order: its name and the face that goes with it (an expression's id or nothing), each a u8 length and UTF-8.
+A frame: the hips' place, 3 x i16 (/16384 m), relative to the middle of the feet when
 standing and to the character's origin when walking (there without drift, and x and y around 0); how far the left foot is ahead of the right one and
 above it, 2 x i16 (/16384 m); per bone how it is turned from the rest pose, in object space (+X right,
 +Y forward, +Z up; the rest pose faces +Y), 4 x i16 (/32767). Gaits run through `strides` strides of 32
 frames, the left foot furthest forward at frame 0 and the right one at 16; the others are 30 a second.
 
-usage: holo_loco_anim.py --vr2 <VR2 export>/Assets --out private/anim/HoloStyle.anim
+usage: holo_loco_anim.py --vr2 <VR2 export>/Assets [--vr1 <VR1 export>/Assets] --out private/anim/HoloStyle.anim
+         [--keep FILE]       a file made before: GTA's own clips are taken from it, the rest is made anew
          [--cd DIR]          the clip dictionaries, already extracted (or a place to extract them to)
          [--game DIR]        the game, to extract them from
          [--openrage DIR]    OpenRAGE's source tree with a release build (~/tools/openrage)
@@ -52,16 +55,35 @@ IDLE = [(LUCIA + "idle", "idle@stance_left/idle"), (LUCIA + "idle", "idle@stance
 # (kind, take, from, to): passages of the real Holo standing.
 STANDING = [
     (2, 48, 17.9, 21.4), (2, 30, 10.9, 16.3), (2, 16, 14.0, 19.2),
-    (3, 11, 1.2, 9.2),    # hands on her hips, looking about
-    (3, 37, 13.6, 19.0),  # head on one side, then the other
-    (3, 41, 3.0, 9.5),    # looks over her shoulder
-    (3, 16, 4.0, 13.6),   # hands behind her back
-    (3, 41, 11.2, 22.4),  # arms folded
+    (3, 11, 1.2, 8.4, "Look about, hands on hips", ""),
+    (3, 37, 13.6, 19.0, "Head to either side", ""),
+    (3, 41, 3.0, 9.5, "Look over her shoulder", ""),
+    (3, 16, 4.0, 13.6, "Hands behind her back", ""),
+    (3, 41, 11.2, 23.5, "Arms folded", ""),
+]
+# The same from the first VR game, where the player can touch her: what she does there without a word. (A number instead
+# of a clip's name: a take of the second game. New ones go to the end: gestures are asked for by their number.)
+# After the way the arms are held: "slower" stretches the time, "arms" takes arms from another passage: which, the take,
+# the second, the way they are held there, and how far they turn with the chest (1) or hang down as they did there (0).
+FIRST = "/Resources/objects/character/holo_bakery_low/Holo_Bakery.prefab"
+TOUCHED = [
+    (3, "Fureai_05", 0.0, 6.6, "Stretch", "happy", "wide"),
+    (3, "Fureai_07", 0.0, 4.95, "Tilt her head", "gentle", "hips"),
+    (5, "Fureai_02", 0.0, 3.6, "Lean in, teasing", "smirk", "hips"),
+    (5, "Fureai_06", 0.0, 4.95, "Alas!", "sad", "wide"),
+    (5, "Fureai_25_1", 2.9, 7.0, "Giggle", "laughing", "wide"),
+    # Her head goes right back at 11.0 s, a hand at her mouth. (The other one is held out there: she has just eaten.)
+    (5, "Fureai_25_1", 9.5, 12.3, "Yawn behind her hand", "yawning", "wide", {"slower": 1.45, "arms": ("L", 48, 17.9, "stand", 0.35)}),
+    # (Her arms dangle there.)
+    (5, "Fureai_15", 0.0, 5.3, "Rock from side to side, bored", "unimpressed", "wide", {"arms": ("LR", 16, 7.0, "close behind", 1.0)}),
+    (5, 11, 13.0, 18.9, "Sigh, arms folded", "sulking", "folded"),
 ]
 
+# The fastest a gesture may be: a wrist, m/s, and the head, degrees/s.
+PACE = (1.45, 230)
 # How the arms are brought in: from how far out (m), how much of the rest stays, how much of the wrist's bend.
-ARMS_IN = {"walk": (0.27, 0.6, 0.55), "run": (0.30, 0.45, 0.5), "stand": (0.26, 0.6, 1.0), "hips": (0.25, 0.4, 1.0), "behind": (0.27, 0.8, 1.0, 0.05),
-           "folded": (0.26, 0.6, 1.0, 0.0, 0.05)}
+ARMS_IN = {"walk": (0.27, 0.6, 0.55), "run": (0.30, 0.45, 0.5), "stand": (0.26, 0.6, 1.0), "hips": (0.25, 0.4, 1.0), "behind": (0.27, 0.8, 1.0, 0.05), "close behind": (0.27, 0.8, 1.0, 0.025),
+           "folded": (0.26, 0.6, 1.0, 0.0, 0.05), "wide": (0.60, 1.0, 1.0)}
 
 
 def joaat(s):
@@ -292,9 +314,9 @@ class Takes:
         for _b, _B in (("Clavicle", "Shoulder"), ("UpperArm", "Arm"), ("Forearm", "ForeArm"), ("Hand", "Hand"), ("Thigh", "UpLeg"), ("Calf", "Leg"), ("Foot", "Foot")):
             MAP[f"SKEL_{_s}_{_b}"] = _S + _B
 
-    def __init__(self, assets, sk):
-        self.assets, self.sk = assets, sk
-        s = open(assets + "/Game/AddressableResources/Prefabs/Characters/Holo.prefab", encoding="utf8", errors="replace").read()
+    def __init__(self, assets, sk, prefab="/Game/AddressableResources/Prefabs/Characters/Holo.prefab", clips="/AnimationClip/Take 001_%s.anim"):
+        self.clips, self.sk = assets + clips, sk
+        s = open(assets + prefab, encoding="utf8", errors="replace").read()
         docs = {m[2]: (int(m[1]), m[3]) for m in re.finditer(r"^--- !u!(\d+) &(-?\d+).*?\n(.*?)(?=^--- |\Z)", s, re.S | re.M)}
         ref = lambda b, k: (re.search(r"^  " + k + r": \{fileID: (-?\d+)", b, re.M) or [0, None])[1]
         vec = lambda b, k: np.array([float(x) for x in re.findall(r"[xyzw]: ([-\d.eE+]+)", re.search(r"^  " + k + r": (.*)$", b, re.M)[1])])
@@ -350,7 +372,7 @@ class Takes:
     def take(self, k):
         if k in self.cache:
             return self.cache[k]
-        s = open(f"{self.assets}/AnimationClip/Take 001_{k}.anim", errors="replace").read()
+        s = open(self.clips % k, errors="replace").read()
         ts = np.arange(0, float(re.search(r"m_StopTime: ([-\d.e]+)", s)[1]), 1 / 30)
         curves = {}
         for sec, c in (("m_RotationCurves", "r"), ("m_PositionCurves", "t")):
@@ -412,6 +434,33 @@ def put(sk, pose, kind, k, speed, stride, length, hips):
     d = np.concatenate(d, 1).round()
     assert np.abs(d).max() <= 32767 and np.isfinite(d).all()
     return struct.pack("<BBHfff", kind, k, n, speed, stride, length) + d.astype("<i2").tobytes()
+
+
+def calmly(sk, pose, slower=1.0):
+    """The makers of the VR games let her move very briskly. Where a wrist is faster than PACE[0] (m/s, seen from her
+    hips) or her head turns faster than PACE[1] (degrees/s), the passage takes longer, with no jump in its pace.
+    All of it takes `slower` times as long."""
+    t, q = pose["SKEL_Pelvis"]
+    back = conj(mul(q, conj(sk.rest["SKEL_Pelvis"][1])))
+    speed = lambda x: np.linalg.norm(np.gradient(x, axis=0), axis=1) * 30
+    wrist = np.maximum(*[speed(turned(back, pose[f"SKEL_{s}_Hand"][0] - t)) for s in "LR"])
+    h = pose["SKEL_Head"][1]
+    d = np.abs((h[1:] * h[:-1]).sum(1)).clip(0, 1)
+    head = np.degrees(2 * np.arccos(d)) * 30
+    head = np.maximum(np.r_[head, head[-1]], np.r_[head[0], head])
+    k = np.maximum(np.maximum(wrist / PACE[0], head / PACE[1]), slower)
+    wide = np.array([k[max(i - 3, 0):i + 4].max() for i in range(len(k))])
+    g = np.exp(-0.5 * (np.arange(-6, 7) / 2.5) ** 2)
+    k = np.convolve(np.pad(wide, 6, "edge"), g / g.sum(), "valid")
+    at = np.r_[0, np.cumsum((k[1:] + k[:-1]) / 2)]
+    u = np.interp(np.arange(int(at[-1]) + 1), at, np.arange(len(k)))
+    i = np.minimum(u.astype(int), len(k) - 2)
+    f = (u - i)[:, None]
+    out = {}
+    for b, (t, q) in pose.items():
+        q = q * np.cumprod(np.concatenate([[1], np.where((q[1:] * q[:-1]).sum(1) < 0, -1, 1)]))[:, None]
+        out[b] = (t[i] + (t[i + 1] - t[i]) * f, unit(q[i] + (q[i + 1] - q[i]) * f))
+    return out
 
 
 def upright(sk, pose, kind):
@@ -479,11 +528,42 @@ def arms_in(sk, pose, clear, keep, wrist=1.0, back=0.0, fold=0.0):
     return out
 
 
+def arms_of(sk, pose, sides, like, follow):
+    """The arms (`sides`: L, R or both) as at the first moment of the passage `like`. They turn with the chest as far as
+    `follow` says; what is left of 1 stays as it was there against the ground, as an arm does that just hangs."""
+    out = dict(pose)
+    turn = mul(pose["SKEL_Spine3"][1], conj(like["SKEL_Spine3"][1][0]))
+    for s in sides:
+        last = "SKEL_Spine3"
+        for b, f in ((f"SKEL_{s}_Clavicle", 1.0), *((f"SKEL_{s}_{b}", follow) for b in ("UpperArm", "Forearm", "Hand"))):
+            t, q = like[b][0][0], like[b][1][0]
+            along = mul(turn, q)
+            still = q * np.where((along * q).sum(1) < 0, -1, 1)[:, None]
+            place = out[last][0] + turned(out[last][1], turned(conj(like[last][1][0]), t - like[last][0][0]))
+            out[b] = (place, unit(still + (along - still) * f))
+            last = b
+    return out
+
+
+def kept(path):
+    """GTA's own clips out of a file made before: they are the first in it, and their number is known."""
+    d = open(path, "rb").read()
+    n, at, out = struct.unpack_from("<H", d, 8)[0], 12 + 4 * len(BONES), []
+    assert d[:4] == b"HLOC" and struct.unpack_from("<2H", d, 4) == (1, len(BONES))
+    for _ in range(min(n, len(GAITS) + len(IDLE))):
+        size = 16 + struct.unpack_from("<H", d, at + 2)[0] * (10 + 8 * len(BONES))
+        out.append(d[at:at + size])
+        at += size
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     p.add_argument("--vr2", required=True)
+    p.add_argument("--vr1")
     p.add_argument("--out", required=True)
+    p.add_argument("--keep")
     p.add_argument("--cd")
     p.add_argument("--game")
     p.add_argument("--openrage", default=os.path.expanduser("~/tools/openrage"))
@@ -495,10 +575,10 @@ def main():
     sk = Skeleton(a.skeleton)
     tmp = tempfile.TemporaryDirectory()
     work = os.path.abspath(a.work or tmp.name)
-    out = []
-    clips = game_clips(a, sk, work)
+    out = kept(a.keep) if a.keep else []
+    clips = {} if a.keep else game_clips(a, sk, work)
     find = lambda dic, clip: next(v for (d, c), v in clips.items() if d == dic and (c == clip or c.endswith("@" + clip)))
-    for kind, dic, clip, keep in GAITS:
+    for kind, dic, clip, keep in [] if a.keep else GAITS:
         pose, way = find(dic, clip)
         s, k, speed, stride = gait(pose, way, keep)
         if kind == 0:
@@ -512,12 +592,29 @@ def main():
         out.append(put(sk, s, kind + 16 * bool(re.search("@(run|sprint)", dic + clip)), k, speed, stride, stride / speed, hips))
         print(f"{'her' if kind == 0 else 'the game'}: {dic.replace(G, '')} {clip}: {speed:.2f} m/s, stride {stride:.2f} m, {k} strides")
     takes = Takes(a.vr2, sk)
-    rest = [(find(*i)[0], 4, "the game's " + i[1]) for i in IDLE] + [(takes.standing(k, x, y), kind, f"take {k}, {x} to {y} s") for kind, k, x, y in STANDING]
+    rest = ([] if a.keep else [(find(*i)[0], 4, "the game's " + i[1]) for i in IDLE]) + [(takes.standing(k, x, y), kind, f"take {k}, {x} to {y} s") for kind, k, x, y, *_ in STANDING]
+    names = [n[4:6] for n in STANDING if n[0] == 3]
+    hold, other = {}, {}
+    if a.vr1:
+        first = Takes(a.vr1, sk, FIRST, "/Resources/animations/minigame/%s.anim")
+        for kind, k, x, y, name, face, how, *more in TOUCHED:
+            rest.append(((takes if isinstance(k, int) else first).standing(k, x, y), kind, f"{k}, {x} to {y} s"))
+            hold[rest[-1][2]] = how
+            other[rest[-1][2]] = more[0] if more else {}
+            names.append((name, face))
     for pose, kind, what in rest:
         if kind != 4:
-            pose = upright(sk, pose, kind)
-            how = [k for k, v in {"hips": "take 11,", "behind": "take 16, 4.0", "folded": "take 41, 11.2"}.items() if v in what]
+            if kind != 5:
+                pose = upright(sk, pose, kind)
+            how = [hold[what]] if what in hold else [k for k, v in {"hips": "take 11,", "behind": "take 16, 4.0", "folded": "take 41, 11.2"}.items() if v in what]
             pose = arms_in(sk, pose, *ARMS_IN[(how + ["stand"])[0]])
+            more = other.get(what, {})
+            if "arms" in more:
+                sides, k, x, how, follow = more["arms"]
+                like = arms_in(sk, upright(sk, takes.standing(k, x, x + 0.1), 2), *ARMS_IN[how])
+                pose = arms_of(sk, pose, sides, like, follow)
+            if kind in (3, 5):
+                pose = calmly(sk, pose, more.get("slower", 1.0))
         feet = (pose["SKEL_L_Foot"][0] + pose["SKEL_R_Foot"][0]) / 2
         hips = pose["SKEL_Pelvis"][0] - feet
         if kind == 4:  # its mean is all that is needed
@@ -526,6 +623,7 @@ def main():
         out.append(put(sk, pose, kind, 0, 0.0, 0.0, (len(hips) - 1) / 30, hips))
         print(f"standing ({kind}): {what}: hips {hips.mean(0).round(3)} from the feet")
     data = b"HLOC" + struct.pack("<4H", 1, len(BONES), len(out), STEPS) + b"".join(struct.pack("<I", joaat(b)) for b in BONES) + b"".join(out)
+    data += b"".join(bytes([len(s.encode())]) + s.encode() for n in names for s in n)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     open(a.out, "wb").write(data)
     print(a.out, len(data), "bytes")

@@ -42,16 +42,20 @@ pub fn load() {
     *TAIL.lock() = read(&TAIL_FILE, &ON_TAIL, "her tail only sways a little");
 }
 
-/// The place of `viper::chains::Mood::Limp` in `viper::skin_slots::MOODS`.
+/// The places of `viper::chains::Mood`s in `viper::skin_slots::MOODS`.
+const HAPPY: u32 = 1;
+const RESTLESS: u32 = 2;
+const LOW: u32 = 3;
+const HIGH: u32 = 4;
 const LIMP: u32 = 5;
 
 /// The tail's mood for an expression (a place in `viper::skin_slots::MOODS`).
 fn mood_of(face: &str) -> u32 {
     match face {
-        "happy" | "laughing" | "wink_left" | "wink_right" => 1,
-        "angry" | "sulking" => 2,
-        "sad" | "unimpressed" => 3,
-        "smirk" | "surprised" => 4,
+        "happy" | "laughing" | "wink_left" | "wink_right" => HAPPY,
+        "angry" | "sulking" => RESTLESS,
+        "sad" | "unimpressed" => LOW,
+        "smirk" | "surprised" => HIGH,
         _ => 0,
     }
 }
@@ -98,6 +102,9 @@ const BIKES: [u64; 4] = [
 static VEHICLE: AtomicU64 = AtomicU64::new(0);
 static SEAT: Mutex<Option<[u64; 2]>> = Mutex::new(None);
 static KIND: Mutex<(u64, bool)> = Mutex::new((0, false));
+/// The one she is getting into, from the open door on until she sits in it: the entity and its model.
+const ENTERS_ONE: u64 = 0x27C8_5A03_06D9_6E51; // GET_VEHICLE_PED_IS_ENTERING
+static ENTERS: Mutex<(usize, u64)> = Mutex::new((0, 0));
 
 const YES_ARMS: u32 = 1 << 16;
 const ASTRIDE: u32 = 1 << 17;
@@ -116,6 +123,8 @@ fn is_something(handle: [u64; 2]) -> bool {
 pub fn ask(host: &Host) {
     let Some(ped) = *ASKED.lock().unwrap_or_else(|e| e.into_inner()) else {
         ANSWERS.store(0, Relaxed);
+        *ENTERS.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
+        crate::senses::ask(host, [None; 2]);
         return;
     };
     // (In a vehicle: getting in counts.)
@@ -139,11 +148,25 @@ pub fn ask(host: &Host) {
         a |= 1 << 15;
     }
     // SAFETY: as above; these give a handle, two cells.
-    let holds = HELD.map(|hash| unsafe { host.natives().call::<2>(hash, &ped) }.is_some_and(is_something));
+    let things = HELD.map(|hash| unsafe { host.natives().call::<2>(hash, &ped) }.filter(|&h| is_something(h)));
+    let holds = things.map(|h| h.is_some());
+    crate::senses::ask(host, [things[0], things[1]]);
     if yes(RELOADING).unwrap_or(false) || holds.contains(&true) {
         a |= YES_ARMS;
     }
-    let model = VEHICLE.load(Relaxed);
+    // (At the open door she is in none yet, but about to sit down.)
+    let mut model = VEHICLE.load(Relaxed);
+    let mut enters = (0, 0);
+    if model == 0 && a & 1 != 0 {
+        // SAFETY: as above; the ped and a flag, a handle back.
+        let at = unsafe { host.natives().call::<2>(ENTERS_ONE, &[ped[0], ped[1], 0]) }.filter(|&h| is_something(h)).map_or(0, viper_rt::engine::entity_from_script_handle);
+        if at != 0 {
+            // SAFETY: the game just resolved the handle to a live entity.
+            enters = (at, unsafe { viper_rt::engine::model_of(at) });
+            model = enters.1;
+        }
+    }
+    *ENTERS.lock().unwrap_or_else(|e| e.into_inner()) = enters;
     let mut kind = KIND.lock().unwrap_or_else(|e| e.into_inner());
     if kind.0 != model {
         // SAFETY: as above; these take a model's hash.
@@ -169,6 +192,8 @@ pub fn ask(host: &Host) {
 /// Every frame of the mod: how much of the layer to show. `ped`: who wears the model, None while
 /// nobody does or another mod poses them.
 pub fn tick(g: &Game<'_>, ped: Option<&Ped<'_>>) {
+    crate::senses::tick(g, ped);
+    crate::sounds::hear(g, ped.is_some());
     let handle = ped.and_then(|p| p.entity().handle().ok());
     *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = handle.map(|h| h.0);
     let vehicle = ped.and_then(|p| p.vehicle().ok().flatten());
@@ -178,10 +203,25 @@ pub fn tick(g: &Game<'_>, ped: Option<&Ped<'_>>) {
     let a = ANSWERS.load(Relaxed);
     let astride = vehicle.is_some() && a & ASTRIDE != 0;
     RIDE.store(astride, Relaxed);
+    // (The answer for this model: getting on a bike she would be in a car for a frame, and her tail fall into it.)
+    let enters = ped.map_or((0, 0), |_| *ENTERS.lock().unwrap_or_else(|e| e.into_inner()));
+    let (model, kind) = (if vehicle.is_some() { VEHICLE.load(Relaxed) } else { enters.1 }, *KIND.lock().unwrap_or_else(|e| e.into_inner()));
+    viper::skin_slots::ABOARD.store(model != 0 && kind == (model, false), Relaxed);
+    viper::skin_slots::ENTERS.store(if vehicle.is_some() { 0 } else { enters.0 }, Relaxed);
     crate::shape::show(if astride { VEHICLE.load(Relaxed) } else { 0 });
     // (Knocked down or dead, her tail lies as it fell.)
     let down = a & (1 << RAGDOLL) != 0 || ped.is_some_and(|p| !p.is_alive());
-    MOOD.store(if down { LIMP } else { mood_of(viper::face_morph::shown().id) }, Relaxed);
+    use crate::senses::Says;
+    MOOD.store(match crate::senses::says() {
+        _ if down => LIMP,
+        Says::Afraid => HIGH,
+        Says::Shakes => RESTLESS,
+        Says::Pleased => HAPPY,
+        says => match mood_of(viper::face_morph::now_shown().id) {
+            0 if says == Says::Soaked => LOW,
+            m => m,
+        },
+    }, Relaxed);
     let away = a & KNOWN == 0 || a & ((1 << AWAY.len()) - 1) != 0 || a & (1 << 15) == 0;
     let show = ON.load(Relaxed)
         && !away
@@ -189,6 +229,15 @@ pub fn tick(g: &Game<'_>, ped: Option<&Ped<'_>>) {
         && ped.is_some_and(|p| p.is_alive())
         && !g.cutscene_active();
     let hands = a & YES_ARMS == 0 && ped.is_some_and(|p| !p.is_armed().unwrap_or(false));
+    // Only these can wait: a pose of the game's own she takes up, or something she handles.
+    const GENTLE: u32 = 1 << 11 | 1 << 12;
+    viper::skin_slots::STYLE_HURRY.store(!show && (a & KNOWN == 0 || a & ((1 << AWAY.len()) - 1) & !GENTLE != 0 || a & (1 << 15) == 0 || vehicle.is_some()), Relaxed);
     STYLE_WEIGHT.store(if show { 1000 } else { 0 }, Relaxed);
     STYLE_ARMS.store(if show && hands { 1000 } else { 0 }, Relaxed);
+    // (Falling, in the air, climbing, swimming, thrown about.)
+    const OFF: u32 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << RAGDOLL;
+    viper::skin_slots::GROUNDED.store(a & KNOWN != 0 && a & OFF == 0 && a & (1 << 15) != 0 && vehicle.is_none(), Relaxed);
+    let posed = a & (1 << 11) != 0;
+    let calm = !down && vehicle.is_none() && !matches!(crate::senses::says(), Says::Afraid | Says::Shakes) && !crate::senses::hurried(6.0);
+    crate::temper::tick(g, ped, show && hands, posed, calm);
 }
