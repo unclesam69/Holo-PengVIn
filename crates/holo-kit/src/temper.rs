@@ -18,6 +18,8 @@ pub static SITS: AtomicBool = AtomicBool::new(true);
 pub static FOOD: AtomicBool = AtomicBool::new(true);
 pub static GROOMS: AtomicBool = AtomicBool::new(true);
 pub static SLEEPY: AtomicBool = AtomicBool::new(true);
+/// Whether there is a tail to look after.
+pub static TAILED: AtomicBool = AtomicBool::new(true);
 /// toml `debug_temper` (test): how tipsy she is, how many times faster she gets bored, and what hour it is, as
 /// bits of f32, `u32::MAX` for as it comes.
 pub static FORCED: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
@@ -453,7 +455,7 @@ pub fn ask(host: &Host, stir: bool) -> Shows {
     }
 
     // ---- and once she sits
-    let does = st.rest.step(st.bored.sits, late, GROOMS.load(Relaxed), stir, luck, dt);
+    let does = st.rest.step(st.bored.sits, late, GROOMS.load(Relaxed) && TAILED.load(Relaxed), stir, luck, dt);
     sitting::GROOM.store(if does == Sits::Grooms { 1000 } else { 0 }, Relaxed);
     sitting::DOZE.store(if does == Sits::Dozes { 1000 } else { 0 }, Relaxed);
     let down = st.bored.sits.is_some() && so.posed && !so.high;

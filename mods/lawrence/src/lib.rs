@@ -10,23 +10,24 @@ use holo_kit::character::{self, Lead};
 use holo_kit::files::{seed_defaults, Carry};
 use holo_kit::{JASON, LUCIA};
 use pengvin_mod::Host;
-use viper::Mod;
+use viper::{Key, Mod};
 
 holo_kit::pengvin_mod!("Lawrence", crate::register, crate::files, crate::hooks, crate::stop);
 
 static LAWRENCE: Lead = Lead {
     name: "Lawrence",
+    he: true,
     model: JASON,
     other: LUCIA,
     settings: "lawrence.toml",
-    glb: "KraftJason.glb",
+    glb: "Lawrence.glb",
     lines: lines::LINES,
-    // No key of his own: set `menu` under [keys] in viper.toml.
-    menu_key: None,
+    // The same as Holo's: it opens the menu of whoever is played.
+    menu_key: Some(Key::L),
     animate: None,
     style: None,
     tail: None,
-    outfits: &[("Merchant", "KraftJason.glb")],
+    outfits: &[("Merchant", "Lawrence.glb"), ("Merchant (as he was)", "KraftJason.glb")],
 };
 
 /// The old mod's settings that were for both leads. (Not `rules`, `from`, `to` and `play_as`: those said

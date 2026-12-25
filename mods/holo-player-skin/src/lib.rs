@@ -15,6 +15,7 @@ holo_kit::pengvin_mod!("Holo Player Skin", crate::register, crate::files, crate:
 
 static HOLO: Lead = Lead {
     name: "Holo",
+    he: false,
     model: LUCIA,
     other: JASON,
     settings: "viper_model_replacement.toml",
@@ -32,6 +33,11 @@ static HOLO: Lead = Lead {
         ("Bakery, with apron", "HoloBakery.glb"),
         ("Travelling clothes (older model)", "HoloFlow.glb"),
         ("Myuri, her daughter", "Myuri.glb"),
+        ("Travelling clothes (finer)", "HoloBestFine.glb"),
+        ("Travelling clothes, VR (finer)", "HoloTravelFine.glb"),
+        ("White dress and braid (finer)", "HoloDressFine.glb"),
+        ("Bakery, with apron (finer)", "HoloBakeryFine.glb"),
+        ("Myuri (finer)", "MyuriFine.glb"),
     ],
 };
 

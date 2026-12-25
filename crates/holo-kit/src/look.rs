@@ -1,10 +1,18 @@
 //! A character model and the files that lie beside it: `.tex` (colours), `.hair` (hair physics),
 //! `.morph` (face shapes).
 
+use core::sync::atomic::Ordering::Relaxed;
+
 use crate::{model_file, tex_decode};
 
 /// toml `tail_body`: how thick the tail's fur is, 1 as modelled (f32 bits).
 pub static TAIL_BODY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x3FA6_6666);
+
+/// toml `miami`: the look made for the game's light, for models that have one (`<stem>.miami.tex` and `.miami.surf`,
+/// tools/holo_light.py).
+pub static MIAMI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the model read last has one.
+pub static HAS_MIAMI: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// A model read from its file, with the colours that go on it.
 pub struct Look {
@@ -33,16 +41,23 @@ pub fn read_look(glb_path: &str) -> Result<Look, Option<String>> {
     if !asset.has_skin_weights() {
         asset.auto_skin_humanoid();
     }
-    let fur = f32::from_bits(TAIL_BODY.load(core::sync::atomic::Ordering::Relaxed));
+    let fur = f32::from_bits(TAIL_BODY.load(Relaxed));
     let points = viper::tail_skin::smooth(&mut asset, fur);
     viper::dlog!("tail: {points} points follow a smooth curve, {fur} times as thick");
     // Baked colour texture next to the model: `<stem>.tex` = u32 width, u32 height, RGBA8.
-    let tex_path = match full.rfind('.') {
-        Some(i) => format!("{}.tex", &full[..i]),
-        None => format!("{full}.tex"),
+    let stem = full.rfind('.').map_or(full.as_str(), |i| &full[..i]);
+    let beside = |ending: &str, most: usize| {
+        let wide: Vec<u16> = format!("{stem}{ending}").encode_utf16().collect();
+        viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&wide], ""), most)
     };
-    let tex_wide: Vec<u16> = tex_path.encode_utf16().collect();
-    let tex_bytes = viper_rt::sys::read_file(&viper_rt::sys::WidePath::join(&[&tex_wide], ""), 4096 * 4096 * 4 + 8);
+    // (Both of its files, or it isn't there. The small one tells whether to offer it.)
+    let surface = beside(".miami.surf", 2048 * 2048 * 4 + 8);
+    HAS_MIAMI.store(surface.is_some(), Relaxed);
+    let miami = surface.filter(|_| MIAMI.load(Relaxed)).and_then(|s| Some((s, beside(".miami.tex", 4096 * 4096 * 4 + 8)?)));
+    let (surface, tex_path, tex_bytes) = match miami {
+        Some((s, t)) => (Some(s), format!("{stem}.miami.tex"), Some(t)),
+        None => (beside(".surf", 2048 * 2048 * 4 + 8), format!("{stem}.tex"), beside(".tex", 4096 * 4096 * 4 + 8)),
+    };
     // Hair rig next to the model (`<stem>.hair`, tools/full_detail.py): hair physics.
     let hair_path = match full.rfind('.') {
         Some(i) => format!("{}.hair", &full[..i]),
@@ -69,6 +84,21 @@ pub fn read_look(glb_path: &str) -> Result<Look, Option<String>> {
         None => viper::dlog!("face animation: no shapes at '{morph_path}'"),
     }
     *viper::face_morph::FACE_SHAPES.lock() = shapes;
+    // What she is made of (tools/holo_light.py), laid out like the `.tex`.
+    let picture = |b: Vec<u8>| {
+        let n = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+        let (w, h) = (n(0)?, n(4)?);
+        (b.len() == 8 + w as usize * h as usize * 4).then(|| (w, h, b[8..].to_vec()))
+    };
+    let surface = surface.and_then(picture);
+    // Its relief, if it has one: weave, seams, strands.
+    let relief = beside(if tex_path.ends_with(".miami.tex") { ".miami.norm" } else { ".norm" }, 2048 * 2048 * 4 + 8).and_then(picture);
+    let size = |p: &Option<(u32, u32, Vec<u8>)>| p.as_ref().map(|s| (s.0, s.1));
+    viper::log!("colours from '{tex_path}', surface map {:?}, relief {:?}", size(&surface), size(&relief));
+    // (The finer models are those with a relief: the others are to stay as they are, in everything.)
+    viper::chains::GIVING.store(relief.is_some(), Relaxed);
+    *viper::native_mesh::RELIEF_MAP.lock() = relief;
+    *viper::native_mesh::SURFACE_MAP.lock() = surface;
     crate::style::load();
     let sidecar = tex_bytes.and_then(|b| {
         if b.len() < 8 {

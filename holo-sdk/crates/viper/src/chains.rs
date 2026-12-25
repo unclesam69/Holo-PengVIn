@@ -584,6 +584,10 @@ struct Fallen {
 /// How far the cloth lies from the middle of a leg, m, and how much of that is left at the hem.
 const WRAP: f32 = 0.088;
 const HEM: f32 = 0.75;
+/// How much longer the front of a skirt may hang over raised knees.
+const GIVES: f32 = 0.38;
+/// Whether it may at all: only the finer models' skirts do (`look.rs`).
+pub static GIVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 impl Fallen {
     fn new(f: &Frame, b: &Body, much: f32) -> Option<Fallen> {
@@ -881,6 +885,9 @@ struct Chain {
     given: Vec<V3>,
     /// False until the first pose: `open` has nothing to ease from.
     opened: bool,
+    /// How much longer than it is made it hangs just now (1: as made), and how much it may (0 .. 1).
+    long: f32,
+    gives: f32,
     /// Astride a vehicle: cloth lies on her lap, a tail is a rope, as soon as it may fall.
     riding: bool,
     falls: bool,
@@ -1013,6 +1020,13 @@ impl Solver {
         let (a, b) = (*c.def.points.get(segment)?, *c.def.points.get(segment + 1)?);
         let k = self.feel.girth(0.5 * (c.along[segment] + c.along[segment + 1]));
         ((k - 1.0).abs() > 1.0e-3).then(|| (a, unit(sub(b, a), DOWN), k))
+    }
+
+    /// Cloth that gives: from which point (in the rest pose) and which way that piece is drawn out, and how much. `None`: as made.
+    pub fn stretch(&self, chain: usize, segment: usize) -> Option<(V3, V3, f32)> {
+        let c = self.chains.get(chain).filter(|c| c.long != 1.0)?;
+        let (a, b) = (*c.def.points.get(segment)?, *c.def.points.get(segment + 1)?);
+        Some((a, unit(sub(b, a), DOWN), c.long))
     }
 
     /// Gives its tail movements of its own (`None`: only a slow wave).
@@ -1246,6 +1260,7 @@ impl Solver {
             c.indoors = here;
             if c.def.kind == Kind::Cloth {
                 c.lies = c.lies.max(self.squats);
+                c.gives = if GIVING.load(core::sync::atomic::Ordering::Relaxed) { self.squats * (1.0 - self.ride) * (1.0 - limp) } else { 0.0 };
             }
             c.curls = if c.def.kind == Kind::Tail { rests.max(here) } else { 0.0 };
             if c.curls > 0.0 {
@@ -1508,7 +1523,7 @@ impl Chain {
             parted0: vec![[0.0; 3]; n],
             parted: vec![[0.0; 3]; n],
             given: vec![[0.0; 3]; n],
-            opened: false,
+            opened: false, long: 1.0, gives: 0.0,
             riding: false,
             falls: false,
             lies: 0.0,
@@ -1627,6 +1642,15 @@ impl Chain {
         let open = self.open.map(|o| o * (1.0 - lies.max(wraps)));
         let knee = f.thighs.map_or(0.4, |t| length(sub(t[0].1, t[0].0)));
         let (mut sway, mut nod, mut arc) = (0.0, 0.0, 0.0);
+        // Her knees before her, getting down on the ground or up: pulled over them its front is too short for her shins,
+        // and stands open. It gives, then, as cloth that isn't drawn tight does.
+        let front = lap.map_or(0.0, |l| smooth((dot(flat, l.ahead) - 0.05) / 0.5));
+        let long = if self.def.kind == Kind::Cloth { 1.0 + GIVES * self.gives * front } else { 1.0 };
+        self.long += (long - self.long) * (1.0 - exp(-dt / 0.12));
+        if !((self.long - 1.0).abs() > 1.0e-3 || long > 1.001) {
+            self.long = 1.0;
+        }
+        let long = self.long;
         let mut shut = self.pose[0];
         let course = lap.map_or([[0.0; 3]; 6], |l| l.course(self.pose[0], flat));
         for k in 0..n - 1 {
@@ -1657,22 +1681,22 @@ impl Chain {
             if self.def.kind == Kind::Ear {
                 q = times(self.ear_turn(qa, k), q);
             }
-            let along = sub(self.def.points[k + 1], self.def.points[k]);
+            let along = mul(sub(self.def.points[k + 1], self.def.points[k]), long);
             shut = add(shut, rotate(q, along));
             if open[0] + open[1] > 0.0 {
                 // Past the knee cloth hangs again, unless the lower leg carries it.
-                let a = soft_max(open[0] * (1.0 - 0.6 * smooth((arc + 0.5 * self.len[k] - 0.9 * knee) / 0.2)), open[1], 0.1) - 0.025;
+                let a = soft_max(open[0] * (1.0 - 0.6 * smooth((arc + 0.5 * (self.len[k] * long) - 0.9 * knee) / 0.2)), open[1], 0.1) - 0.025;
                 q = times(about(across, a), q);
             }
-            arc += self.len[k];
+            arc += self.len[k] * long;
             if let (Some(l), true) = (lap, lies > 0.0) {
                 let way = rotate(q, along);
-                let to = l.way(&course, self.pose[k], flat, (arc - self.len[k], arc), t);
+                let to = l.way(&course, self.pose[k], flat, (arc - (self.len[k] * long), arc), t);
                 q = times(arc_of(way, unit(blend(unit(way, DOWN), to, lies), way)), q);
             }
             if let Some(l) = fallen {
                 let way = rotate(q, along);
-                let to = l.way(out, self.pose[k], (arc - self.len[k], arc));
+                let to = l.way(out, self.pose[k], (arc - (self.len[k] * long), arc));
                 q = times(arc_of(way, unit(blend(unit(way, DOWN), to, wraps), way)), q);
             }
             self.rot[k] = q;
@@ -2206,7 +2230,7 @@ impl Chain {
             let before = last;
             let way = sub(here, before);
             last = here;
-            let l = self.len[i - 1];
+            let l = self.len[i - 1] * self.long;
             let from = self.x[i - 1];
 
             let goal = add(from, mul(unit(rotate(between(ONE, bend, p.follow), way), way), l));
@@ -2350,7 +2374,7 @@ impl Chain {
         if speed > FASTEST {
             v = mul(v, FASTEST / speed);
         }
-        self.x[i] = add(from, mul(dir, self.len[i - 1]));
+        self.x[i] = add(from, mul(dir, self.len[i - 1] * self.long));
         self.v[i] = v;
     }
 
@@ -2453,8 +2477,8 @@ impl Chain {
             let rest = add(rotate(anchor.q, self.def.points[k]), anchor.t);
             self.out[k] = Rigid { q: turn, t: sub(at, rotate(turn, rest)) };
             // Exactly where this segment puts the next joint, so that the two meet there.
-            p = add(p, rotate(q, sub(self.def.points[i], self.def.points[k])));
-            own = add(own, mul(dir, self.len[k]));
+            p = add(p, rotate(q, mul(sub(self.def.points[i], self.def.points[k]), self.long)));
+            own = add(own, mul(dir, self.len[k] * self.long));
         }
         self.first = false;
     }

@@ -788,7 +788,10 @@ impl BoneRig {
             ("SKEL_R_Toe0", bones::SKEL_R_TOE0),
         ];
         let mut memo: Vec<Option<TransformV>> = vec![None; view.total_bones()];
-        for (name, id) in NAMED {
+        // (The fingers too: a model's have to be spread as the game's are.)
+        let fingers: Vec<(alloc::string::String, u32)> = ["L", "R"].iter().flat_map(|s| ["00", "01", "02", "11", "12", "13", "21", "22", "23", "31", "32", "33", "41", "42", "43"].map(|n| alloc::format!("SKEL_{s}_Finger{n}")))
+            .map(|n| { let id = crate::glb::bones::joaat_lower(&n); (n, id) }).collect();
+        for (name, id) in NAMED.iter().map(|n| (n.0, n.1)).chain(fingers.iter().map(|f| (f.0.as_str(), f.1))) {
             let Some(bi) = native_mesh::skeleton_bone_index(skel, id).map(|i| i as usize) else {
                 crate::log!("bone_rig: skel {name} missing");
                 continue;

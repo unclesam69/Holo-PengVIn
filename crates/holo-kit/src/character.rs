@@ -31,6 +31,8 @@ const VEIL_MOST: u32 = 900;
 /// Who a character mod puts in whose place.
 pub struct Lead {
     pub name: &'static str,
+    /// The menu speaks of him, not of her.
+    pub he: bool,
     /// The lead they replace, and the other one.
     pub model: Model,
     pub other: Model,
@@ -415,6 +417,9 @@ impl Character {
         FREE[0].store(me, Relaxed);
         let theirs = self.companion.free_skeleton(g);
         FREE[1].store(theirs, Relaxed);
+        let seen = g.player().ok().filter(|_| self.swap.is_some());
+        let skel = seen.as_ref().map_or(0, |me| native_mesh::ped_skeleton(me));
+        crate::style::eyes(g, seen.as_ref().map(|me| &**me), skel);
         // Who wears the model just now, for a way of moving of their own.
         if let Some(p) = g.player().ok().filter(|_| me != 0) {
             crate::style::tick(g, Some(&p));
@@ -481,6 +486,11 @@ impl Character {
                 let _ = me.set_can_ragdoll(false);
             }
         }
+    }
+
+    /// Whether the menu key is meant for this one: not while the other lead is played and has a mod of their own for it.
+    pub fn is_meant(&self, g: &Game<'_>) -> bool {
+        self.their_claim.is_none() || !g.player().and_then(|me| me.model()).is_ok_and(|m| m.hash() == self.lead.other.hash())
     }
 
     /// Whether `m` is a lead with a model of their own, from this mod or another.
@@ -1449,6 +1459,7 @@ mod tests {
     use super::*;
 
     static HOLO: Lead = Lead {
+        he: false,
         name: "Holo",
         model: LUCIA,
         other: JASON,

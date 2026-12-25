@@ -1891,12 +1891,14 @@ pub fn build_native_vb(
     palette_idx: &[[u16; 4]],
     weights: &[[f32; 4]],
 ) -> Option<BuiltSoaVb> {
-    flex_vb(tpl,vs,normals_vs,uvs,colors,palette_idx,weights,false)
+    flex_vb(tpl,vs,normals_vs,&[],uvs,colors,palette_idx,weights,false)
 }
 fn flex_vb(
     tpl: &SoaTemplate,
     vs: &[[f32; 3]],
     normals_vs: &[[f32; 3]],
+    // Which way the picture runs over the surface, and its handedness. Only a relief needs it.
+    tangents: &[[f32; 4]],
     uvs: &[[f32; 2]],
     colors: &[[u8; 4]],
     palette_idx: &[[u16; 4]],
@@ -1972,7 +1974,8 @@ fn flex_vb(
             (4, 41, 4) => {
                 for i in 0..n {
                     let nn = normals_vs.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
-                    put_u32(&mut bytes, pack_normal_frame(nn, None, 1.0));
+                    let t = tangents.get(i);
+                    put_u32(&mut bytes, pack_normal_frame(nn, t.map(|t| [t[0], t[1], t[2]]), t.map_or(1.0, |t| t[3])));
                 }
             }
             // ch9/ch10: 10_10_10_2 or packed-frame tangent/normal channels (never leave zero-filled,
@@ -2791,6 +2794,9 @@ pub struct NativePedMeshSwap {
     pending_aux: [Option<RuntimeTexture>; 2],
     /// Plain white texture for the host samplers named by toml `native_white_tex`.
     pending_white: Option<RuntimeTexture>,
+    /// Its own surface map.
+    surface: Option<RuntimeTexture>,
+    relief: Option<RuntimeTexture>,
     tex_bound: bool,
     tex_backup: ShaderTextureBackup,
     /// Skin colour views (texture, view record, original 32 bytes) that show our texture.
@@ -3169,6 +3175,11 @@ pub static NATIVE_LOWER_MIRROR: core::sync::atomic::AtomicU32 = core::sync::atom
 /// lets light shine through as through skin (hair and sleeves glowed red against the sun) and gives gloss;
 /// green is roughness: green alone is matte cloth.
 pub static NATIVE_SURFACE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x00FF_00FF);
+/// The model's own surface map (`<stem>.surf`: width, height, RGBA8 as above), for the next mesh that is built: which of it is
+/// skin, hair, cloth. Without one it is `NATIVE_SURFACE` all over.
+pub static SURFACE_MAP: viper_rt::sys::Mutex<Option<(u32, u32, Vec<u8>)>> = viper_rt::sys::Mutex::new(None);
+/// The same for its relief (a normal map: `<stem>.miami.norm`; red leans to the right of the picture, green to its top).
+pub static RELIEF_MAP: viper_rt::sys::Mutex<Option<(u32, u32, Vec<u8>)>> = viper_rt::sys::Mutex::new(None);
 /// toml `native_room_scale` (f32 bits; default 1.0): how much more room than the host part's own
 /// buffers the private geometry may take. Above 1, the private (player-owned) buffers are made
 /// bigger than the original's, and a model other than the stock Holo layout may use them.
@@ -3953,6 +3964,8 @@ impl NativePedMeshSwap {
             pending_tex,
             pending_aux,
             pending_white: None,
+            surface: None,
+            relief: None,
             tex_bound: false,
             tex_backup: ShaderTextureBackup::default(),
             view_swaps: Vec::new(),
@@ -5501,8 +5514,14 @@ impl NativePedMeshSwap {
                         cand.idx, worst_info.0, worst_info.1, worst_info.2
                     );
                 }
+                let p_t = if RELIEF_MAP.lock().is_some() {
+                    let at: Vec<[f32; 3]> = p_vs.iter().map(|&p| bind_to_vertex_space(p)).collect();
+                    glb::compute_tangents(&at, &p_n, &p_uv, &local_idx)
+                } else {
+                    Vec::new()
+                };
                 let tpl = unsafe { SoaTemplate::from_live(cand.gd.vdecl, cand.gd.vb)? };
-                let Some(vb) = flex_vb(&tpl, &p_vs, &p_n, &p_uv, &p_col, &p_idx, &p_w,motion_pair.is_some()) else {
+                let Some(vb) = flex_vb(&tpl, &p_vs, &p_n, &p_t, &p_uv, &p_col, &p_idx, &p_w,motion_pair.is_some()) else {
                     set_install_note(alloc::format!("comp[{}] vertex buffer could not be built ({} vertices)", cand.idx, order.len()));
                     return None;
                 };
@@ -6278,6 +6297,8 @@ impl NativePedMeshSwap {
             pending_tex,
             pending_aux,
             pending_white: None,
+            surface: SURFACE_MAP.lock().take().and_then(|(w, h, px)| g.kept_texture(w, h, &px, false)),
+            relief: RELIEF_MAP.lock().take().and_then(|(w, h, px)| g.kept_texture(w, h, &px, true)),
             tex_bound: false,
             tex_backup: ShaderTextureBackup::default(),
             view_swaps: Vec::new(),
@@ -6319,7 +6340,7 @@ impl NativePedMeshSwap {
                 g.create_texture(&alloc::format!("viper_white_{:x}", viper_rt::sys::now_ms() & 0xFFFF_FFFF), 64, 64, &px).ok()
             };
         }
-        if !rt.is_ready(g) || self.pending_aux.iter().flatten().any(|t| !t.is_ready(g)) || self.pending_white.is_some_and(|t| !t.is_ready(g)) {
+        if self.surface.is_some_and(|t| !t.is_ready(g)) || self.relief.is_some_and(|t| !t.is_ready(g)) || !rt.is_ready(g) || self.pending_aux.iter().flatten().any(|t| !t.is_ready(g)) || self.pending_white.is_some_and(|t| !t.is_ready(g)) {
             return;
         }
         if let Some(tex_ptr) = resolve_runtime_texture_ptr(g, rt) {
@@ -6373,6 +6394,19 @@ impl NativePedMeshSwap {
                 for &sg in &self.host_sgs {
                     let n = bind_shader_group_texture_hashes(sg, &white, w, &mut self.tex_backup);
                     crate::log!("native_mesh: sg={sg:#x} samplers {white:08x?} -> white ({n} slots)");
+                    total += n;
+                }
+            }
+            if let Some(s) = self.relief.and_then(|t| resolve_runtime_texture_ptr(g, t)) {
+                for &sg in &self.host_sgs {
+                    let n = bind_shader_group_texture_hashes(sg, &[nm::HASH_BUMP_TEX], s, &mut self.tex_backup);
+                    crate::log!("native_mesh: sg={sg:#x} its own relief ({n} slots)");
+                }
+            }
+            if let Some(s) = self.surface.and_then(|t| resolve_runtime_texture_ptr(g, t)) {
+                for &sg in &self.host_sgs {
+                    let n = bind_shader_group_texture_hashes(sg, &[0xC1C0_1CC4], s, &mut self.tex_backup);
+                    crate::log!("native_mesh: sg={sg:#x} its own surface map ({n} slots)");
                     total += n;
                 }
             }

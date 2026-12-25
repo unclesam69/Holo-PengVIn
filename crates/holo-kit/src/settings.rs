@@ -31,7 +31,7 @@ impl Settings {
     /// What a character's model is built with, as one number: another one means building it again.
     pub fn build_key(&self) -> u64 {
         let builds = |k: &str| {
-            (["native_", "hair_", "face_", "rig_"].iter().any(|p| k.starts_with(p)) && k != "native_dump" && k != "face_hold") || ["skin_exact", "joint_fix", "scale", "z_offset"].contains(&k)
+            (["native_", "hair_", "face_", "rig_"].iter().any(|p| k.starts_with(p)) && k != "native_dump" && k != "face_hold") || ["skin_exact", "joint_fix", "scale", "z_offset", "miami"].contains(&k)
         };
         // (Of several the last one counts, wherever it stands: so by name.)
         let all: std::collections::BTreeMap<String, &str> = self.kv.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str())).filter(|(k, _)| builds(k)).collect();
@@ -394,9 +394,11 @@ pub fn apply_native(s: &Settings) {
         viper::hair_sim::HAIR_PHYSICS.store(v, Relaxed);
         viper::skin_slots::EXACT.store(get_bool("skin_exact").unwrap_or(true), Relaxed);
         viper::skin_slots::PHYSICS.store(get_bool("physics").unwrap_or(true), Relaxed);
+        viper::skin_slots::HIDE_HEAD.store(get_bool("hide_head").unwrap_or(true), Relaxed);
         crate::style::ON.store(get_bool("own_style").unwrap_or(true), Relaxed);
         let body = get("tail_body").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.3);
         crate::look::TAIL_BODY.store(body.clamp(0.5, 2.5).to_bits(), Relaxed);
+        crate::look::MIAMI.store(get_bool("miami").unwrap_or(false), Relaxed);
         crate::senses::ON.store(get_bool("reactions").unwrap_or(true), Relaxed);
         crate::senses::SIPS.store(get_bool("sips").unwrap_or(true), Relaxed);
         for (flag, key) in [(&crate::temper::TIPSY, "tipsy"), (&crate::temper::BORED, "bored"), (&crate::temper::SITS, "sits"), (&crate::temper::FOOD, "food"), (&crate::temper::GROOMS, "grooms"), (&crate::temper::SLEEPY, "sleepy")] {

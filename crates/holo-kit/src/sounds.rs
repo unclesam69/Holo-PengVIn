@@ -148,7 +148,7 @@ pub fn hear(g: &viper::Game<'_>, on: bool) {
     *viper::skin_slots::MOVED.lock() = (on && VOLUME.load(Relaxed) > 0).then_some(moved);
     if on && VOLUME.load(Relaxed) > 0 {
         let cam = g.rendered_camera();
-        let (s, c) = cam.rotation.yaw.to_radians().sin_cos();
+        let (s, c) = cam.rotation.yaw.sin_cos();
         listen([cam.position.x as f64, cam.position.y as f64, cam.position.z as f64], [c, s, 0.0]);
     }
 }

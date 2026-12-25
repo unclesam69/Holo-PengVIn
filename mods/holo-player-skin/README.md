@@ -48,6 +48,9 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
 - Small sounds of her own: boots, the swish of her tail, sitting down, combing. The files aren't part of the mod: `tools/holo_sounds.py`
   makes them from your own copies of the VR games, into `mods/sounds/holo` in the data folder. Needs `pw-cat` (PipeWire).
   `sounds = 0.6` is how loud, `sounds = false` or the switch in her menu turns them off; `steps = false` only her steps.
+- Models may bring a relief (`<model>.norm`, a normal map: weave, seams, strands).
+- *Miami mode* in her menu (`miami = true`): a look made for the game's light, with shine on the hair, warmer skin and soft shadows, for
+  models that have the two files for it (`tools/holo_light.py`).
 - Her daughter Myuri can be chosen under Outfit, if her model is there.
 - On anything she sits astride, her tail and skirt are plain physics: weight, wind, and the shape of the vehicle.
 

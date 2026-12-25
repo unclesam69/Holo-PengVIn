@@ -42,6 +42,11 @@ pub static DDS_MIPS: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 
 /// An uncompressed 32-bit DDS file of `rgba` (`width * height * 4` bytes, rows top to bottom).
 pub fn dds_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    dds(width, height, rgba, DDS_MIPS.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// `mips`: with smaller copies of itself for afar.
+fn dds(width: u32, height: u32, rgba: &[u8], mips: bool) -> Result<Vec<u8>> {
     if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
         return Err(Error::InvalidArgument("width and height are 1 to 4096"));
     }
@@ -49,7 +54,6 @@ pub fn dds_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     if rgba.len() != size {
         return Err(Error::InvalidArgument("pixels must be width * height * 4 bytes (RGBA)"));
     }
-    let mips = DDS_MIPS.load(core::sync::atomic::Ordering::Relaxed);
     let levels = if mips { 32 - width.max(height).leading_zeros() } else { 1 };
     let mut out = Vec::with_capacity(128 + size * 4 / 3 + 64);
     let put = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
@@ -203,9 +207,10 @@ impl RuntimeTexture {
     }
 }
 
-/// A texture of one colour, made once ([`Game::plain_texture`]).
+/// A texture made once and kept ([`Game::plain_texture`], [`Game::kept_texture`]).
 struct Plain {
-    rgba: [u8; 4],
+    /// What is in it (a sum over the pixels).
+    rgba: u64,
     size: u32,
     texture: RuntimeTexture,
     /// When it was asked for (ms).
@@ -297,13 +302,17 @@ impl Game<'_> {
     /// (`width * height * 4` bytes, rows top to bottom). The game builds it in the background:
     /// poll [`RuntimeTexture::is_ready`]. [`RuntimeTexture::release`] frees it.
     pub fn create_texture(&self, name: &str, width: u32, height: u32, rgba: &[u8]) -> Result<RuntimeTexture> {
+        self.texture_of(name, width, height, rgba, DDS_MIPS.load(core::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn texture_of(&self, name: &str, width: u32, height: u32, rgba: &[u8], mips: bool) -> Result<RuntimeTexture> {
         if name.is_empty() || name.len() > 63 || !name.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::InvalidArgument("the name is 1 to 63 printable characters"));
         }
         if self.texture_dict(name).is_some_and(|d| d.is_loaded(self)) {
             return Err(Error::Refused("a texture dictionary by that name is loaded"));
         }
-        let file = dds_rgba(width, height, rgba)?;
+        let file = dds(width, height, rgba, mips)?;
         // SAFETY: the file is kept in this mod's state (its heap buffer doesn't move) until released.
         let id = unsafe { engine::texture_request(name, file.as_ptr(), file.len() as u32) }
             .ok_or(Error::Refused("the game did not take the texture"))?;
@@ -316,15 +325,24 @@ impl Game<'_> {
     /// renderer can go on showing what was there before. A normal map that shows another colour turns
     /// the light on the whole body round (one change of outfit in five came out dark).
     pub fn plain_texture(&self, rgba: [u8; 4], size: u32) -> Option<RuntimeTexture> {
+        let px: Vec<u8> = rgba.iter().copied().cycle().take((size * size * 4) as usize).collect();
+        self.kept_texture(size, size, &px, false)
+    }
+
+    /// The same for a small picture: made at its first use and never freed.
+    /// `relief`: seen from afar it is to be calm.
+    pub fn kept_texture(&self, width: u32, height: u32, px: &[u8], relief: bool) -> Option<RuntimeTexture> {
+        let sum = px.chunks_exact(4).fold(0xcbf2_9ce4_8422_2325u64 ^ height as u64, |h, c| (h ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64).wrapping_mul(0x0100_0000_01b3));
+        let (rgba, size) = (sum, width);
         let now = viper_rt::sys::now_ms();
         let mut all = PLAIN.lock();
         all.retain(|p| (p.rgba, p.size) != (rgba, size) || p.texture.is_ready(self) || now.saturating_sub(p.since) < PLAIN_WAIT);
         if let Some(p) = all.iter().find(|p| (p.rgba, p.size) == (rgba, size)) {
             return Some(p.texture);
         }
-        let px: Vec<u8> = rgba.iter().copied().cycle().take((size * size * 4) as usize).collect();
-        let name = alloc::format!("viper_plain_{:08x}_{size}_{:x}", u32::from_be_bytes(rgba), now & 0xFFFF_FFFF);
-        let texture = self.create_texture(&name, size, size, &px).ok()?;
+        let name = alloc::format!("viper_plain_{rgba:016x}_{size}_{:x}", now & 0xFFFF_FFFF);
+        // (A picture of a weave would glitter from afar without them.)
+        let texture = self.texture_of(&name, width, height, px, width > 256 && relief).ok()?;
         all.push(Plain { rgba, size, texture, since: now });
         Some(texture)
     }

@@ -251,6 +251,51 @@ during a run. So: one heavy thing at a time, big work in `private/work/`, runs a
 **Testing** without touching the user's screen: `private/ghost.sh bash private/play.sh N` (hidden desktop,
 own keyboard; KEYS, MODS, MODEL, GO, SHOTS by environment), then `private/sheet.py`. Settings and what is
 switched on are put back afterwards. Still tell the user, since the graphics card is shared.
+### First person (2026-12-24, night)
+
+- PengVIn puts the game's own first person on V / View (`title.first_person`, on by default). The camera sat in our heads: hair and mouth filled the picture.
+- In first person the game skins the player TWICE a frame: for the picture with their skeleton, then for the shadow from a passing copy of it on the
+  stack, with the same list of bones (`skin_slots::stands_in`, `Body::aside`). Both get our matrices now; before, the shadow was torn.
+- Picture: all that hangs on the head goes into the neck (`gone`). No shadow pose seen for 0.2 s: the head goes behind the camera instead (`BEHIND`).
+  On a bike the shoulders are level with the camera and before it: they go back and down to where they are when standing, hands stay (`sit_up`, `drawn_from`).
+- When: `style::eyes` (the game's first person and the camera within 0.5 m, or any camera within 0.17 m of the head). toml `hide_head = false` to compare.
+- `Rotation` is in RADIANS: `sounds::hear` took it for degrees, so left and right of her sounds were wrong. Fixed.
+- Tests: `private/work/tmp/fp.sh N holo|law STEM` (`CAM=off`; the key step `fp:MOD` presses V until the log says so), runs 411 to 433. Seen: on foot,
+  sprint, phone, car, dirt bike. Not seen: weapons, swimming, scenes, other bikes, mirrors, conversations.
+
+### Lawrence brought up to Holo (2026-12-24, night)
+
+- `Lawrence.*` is the user's `KraftJason.*` corrected: fingers laid as Jason's lie at rest (his were straight, Jason's bend by 45 degrees: they pinched
+  into a claw), slimmer, head 7.5 % larger (`private/work/law/fit.py`), then rounded, with Miami look and relief (`private/work/law/fine/make.sh`).
+  `KraftJason.glb` stays as "Merchant (as he was)". Jason's finger bones are in the debug log now (`bone_rig: skel SKEL_L_Finger..`).
+- Hands, second go (the first version's fingers went in waves; the user saw it at once): his whole hand sat 13 degrees sideways of Jason's at the
+  wrist. `fit.py` now turns the hand onto Jason's palm first, then lays each finger along one smooth curve in the plane its joints hinge in, with
+  new joint places and weights. `private/work/law/pose.py` and `round.py` draw the hands from a log's bones, but judge them in the game, close up (`debug_camera = "hand"`).
+  Input is `private/work/law/c/`; the wavy version is in `private/backup-law/wavy-hands/`. Runs 409 (still wavy) and 410 (right).
+- L opens the menu of whoever is played (`Character::is_meant`); `Lead::he` for its wording; `temper::TAILED` keeps him from combing a tail.
+- Moods, dozing, reactions and sounds are the shared code. No gestures, no walk of his own, 8 face shapes.
+- `play_as` in Holo's toml says who a session begins as (`jason` since the user asked to be Lawrence).
+- Tests: `private/law-run.sh N [STEM]`, runs 404 to 410. Not seen: weapons, cars, scenes, dozing, switching leads in the game.
+
+### The finer models (2026-12-24, night)
+
+- `<Model>Fine.*`: the user's five models refined, as outfits of their own ("(finer)" in the menu); the ones they come from are untouched, as
+  the user asked. Put together by `private/make-fine.sh`: rounder meshes from `private/work/finer/finer.py` (at the limits: 31,000 triangles
+  from the hips down, 60,000 above), relief from `private/work/relief/all.sh` (strengths at the top of `relief.rs`).
+- Relief: `<stem>.norm` / `.miami.norm`, 2048, red to the picture's right, green to its TOP (measured, run 398). `RELIEF_MAP`; the
+  vertices carry tangents only for a model that has one; it alone gets smaller copies for afar (`kept_texture(.., true)`).
+- A skirt gives up to 38 % at the front over raised knees (`Chain::long`, `GIVES`, `stretch`), only for models with a relief (`chains::GIVING`).
+- Runs 399 to 403. Not tried with them: cars, bikes, scenes.
+
+### Miami mode (2026-12-24, night)
+
+- A second look per model, made for the game's light: `<stem>.miami.tex` (colours toned down, soft shadows baked in) and `<stem>.miami.surf`
+  (what she is made of). toml `miami` (off), a switch in her menu; flipping it builds her anew (2 s). `look.rs`, `SURFACE_MAP`.
+- The surface map (sampler `c1c01cc4`), measured with a chart on the skirt (run 387): green = roughness, shines below about 120; red = the
+  game's skin, only at high values, and then legs and fingers glow like a lamp against the light: left at 0; blue, alpha: nothing seen.
+- `tools/holo_light.py STEM BAKE OUT` makes both files. BAKE comes from `private/work/light/bake.sh` (short rays, half a minute a model).
+- Pictures in the same lights: `private/light-run.sh N STEM`. Not tried: car headlights.
+
 ### Scenes and costumes (2026-12-24, night)
 
 - The new game's opening put Lucia in a costume without our parts while `tick_player_mesh` stood still for the scene, but

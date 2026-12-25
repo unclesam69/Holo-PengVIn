@@ -25,6 +25,7 @@ static TAIL_FILE: Mutex<Option<&'static str>> = Mutex::new(None);
 pub fn set_files(style: Option<&'static str>, tail: Option<&'static str>) {
     *FILE.lock().unwrap_or_else(|e| e.into_inner()) = style;
     *TAIL_FILE.lock().unwrap_or_else(|e| e.into_inner()) = tail;
+    crate::temper::TAILED.store(tail.is_some(), Relaxed);
 }
 
 /// Hands the clips to the next install. (Every install takes them anew.)
@@ -189,6 +190,60 @@ pub fn ask(host: &Host) {
     }
 }
 
+/// How near to the middle of the head the camera has to be, metres, to be looking out of it: in the game's
+/// first person, out of it, and once it was.
+const INSIDE: [f32; 3] = [0.50, 0.17, 0.22];
+/// How far behind the camera the middle of the head goes then, level: no head of ours, hair and all, reaches
+/// further than 0.21 from there. (Level, because she looks down at herself, and up.)
+const OUT_OF_SIGHT: f32 = 0.24;
+
+/// The way there in object space. `from`: the camera to the head; `yaw`: the camera's, radians; `axes`: right, ahead, up.
+fn out_of_sight(from: [f32; 3], yaw: f32, axes: [viper::Vec3; 3]) -> [f32; 3] {
+    let (s, c) = yaw.sin_cos();
+    let way = [s * OUT_OF_SIGHT - from[0], -c * OUT_OF_SIGHT - from[1]];
+    axes.map(|a| a.x * way[0] + a.y * way[1])
+}
+
+/// Every frame: whether the picture is seen from inside the player's own head (first person, or a camera with
+/// no other room). `skel`: theirs, 0 if they don't wear the model.
+pub fn eyes(g: &Game<'_>, me: Option<&Ped<'_>>, skel: usize) {
+    use viper::skin_slots::EYES;
+    let first = ANSWERS.load(Relaxed) & (1 << AWAY.iter().position(|&h| h == FIRST_PERSON).unwrap_or(31)) != 0;
+    let was = EYES.load(Relaxed);
+    let far = me.filter(|_| skel != 0).and_then(|me| {
+        let bone = viper::native_mesh::skeleton_bone_index(skel, viper::facial::bones::HEAD).filter(|&i| i >= 0)? as usize;
+        let head = *viper::bone_rig::posed_objects(skel, &[bone])?.first()?;
+        // (The head bone lies at the top of the neck; its own axes: x up, y forward.)
+        let up = viper::facial::quat_rotate_vec3(head.1, [0.09, 0.03, 0.0]);
+        let ped = Some(viper_rt::engine::entity_from_script_handle(me.entity().handle().ok()?.0)).filter(|&p| p != 0)?;
+        // SAFETY: the game just resolved the handle to a live entity.
+        let (at, [right, fwd, over]) = unsafe { (viper_rt::engine::position_fine(ped), viper_rt::engine::basis(ped)) };
+        let v: [f32; 3] = std::array::from_fn(|i| head.0[i] + up[i]);
+        let view = g.rendered_camera();
+        let c = view.position;
+        let d = [
+            (at[0] - c.x as f64) as f32 + right.x * v[0] + fwd.x * v[1] + over.x * v[2],
+            (at[1] - c.y as f64) as f32 + right.y * v[0] + fwd.y * v[1] + over.y * v[2],
+            (at[2] - c.z as f64) as f32 + right.z * v[0] + fwd.z * v[1] + over.z * v[2],
+        ];
+        Some(((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(), out_of_sight(d, view.rotation.yaw, [right, fwd, over]), {
+            // (Where the camera is, in object space.)
+            let h = [right, fwd, over].map(|a| a.x * d[0] + a.y * d[1] + a.z * d[2]);
+            std::array::from_fn::<f32, 3, _>(|i| v[i] - h[i])
+        }))
+    });
+    let (far, behind, eye) = (far.map(|f| f.0), far.map(|f| f.1), far.map(|f| f.2));
+    let inside = far.is_some_and(|d| d < INSIDE[if first { 0 } else if was != 0 { 2 } else { 1 }]);
+    let now = if inside { skel } else { 0 };
+    if let Some(b) = behind.filter(|b| inside && b.iter().all(|x| x.is_finite())) {
+        *viper::skin_slots::BEHIND.lock() = b;
+        *viper::skin_slots::EYE.lock() = eye.filter(|e| first && e.iter().all(|x| x.is_finite()));
+    }
+    if EYES.swap(now, Relaxed) != now && (now == 0) != (was == 0) {
+        viper::log!("seen through their own eyes: {inside} (the game's first person {first}, the camera {:.2} m from the head)", far.unwrap_or(-1.0));
+    }
+}
+
 /// Every frame of the mod: how much of the layer to show. `ped`: who wears the model, None while
 /// nobody does or another mod poses them.
 pub fn tick(g: &Game<'_>, ped: Option<&Ped<'_>>) {
@@ -240,4 +295,23 @@ pub fn tick(g: &Game<'_>, ped: Option<&Ped<'_>>) {
     let posed = a & (1 << 11) != 0;
     let calm = !down && vehicle.is_none() && !matches!(crate::senses::says(), Says::Afraid | Says::Shakes) && !crate::senses::hurried(6.0);
     crate::temper::tick(g, ped, show && hands, posed, calm);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_head_goes_behind_the_camera() {
+        use viper::Vec3;
+        // Looking along +y (yaw 0), she herself turned a quarter to the left: her right is ahead.
+        let axes = [Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let from = [0.02, -0.05, -0.03];
+        let way = out_of_sight(from, 0.0, axes);
+        let world = [axes[0].x * way[0] + axes[1].x * way[1], axes[0].y * way[0] + axes[1].y * way[1]];
+        assert!((from[0] + world[0]).abs() < 1e-5 && (from[1] + world[1] + OUT_OF_SIGHT).abs() < 1e-5 && way[2].abs() < 1e-6, "{way:?}");
+        // Looking along -x (yaw 90): behind is +x.
+        let way = out_of_sight([0.0; 3], std::f32::consts::FRAC_PI_2, [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)]);
+        assert!((way[0] - OUT_OF_SIGHT).abs() < 1e-5 && way[1].abs() < 1e-5, "{way:?}");
+    }
 }

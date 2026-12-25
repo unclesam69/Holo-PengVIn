@@ -193,8 +193,10 @@ unsafe extern "C" fn before_body(_user: usize, regs: *mut Regs) {
     let skel = r.rcx as usize;
     guarded(|| {
         tell(&ON_BODY, skel);
+        // (The count is 32 bits: what is above it is whatever the caller left there.)
+        let c = Call { rsp: r.rsp, skel, to: r.rdx as usize, count: r.r8 as u32 as usize, bones: r.r9 as usize };
         if !skin_slots::watched(skel) {
-            calls(|v| v.clear(r.rsp));
+            calls(|v| if skin_slots::stands_in(c.bones) { v.begin(c) } else { v.clear(r.rsp) });
             return;
         }
         if RECORD_MOTION.load(Relaxed) {
@@ -203,8 +205,6 @@ unsafe extern "C" fn before_body(_user: usize, regs: *mut Regs) {
         if RECORD_POSES.load(Relaxed) {
             record_poses(skel);
         }
-        // (The count is 32 bits: what is above it is whatever the caller left there.)
-        let c = Call { rsp: r.rsp, skel, to: r.rdx as usize, count: r.r8 as u32 as usize, bones: r.r9 as usize };
         calls(|v| v.begin(c));
     });
 }

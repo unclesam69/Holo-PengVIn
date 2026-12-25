@@ -32,6 +32,7 @@ impl CharacterMenu {
     fn main(&self) -> Vec<Row> {
         let c = self.of.borrow();
         let lead = model_label(c.lead.model);
+        let he = c.lead.he;
         let mut rows = vec![
             Row::toggle(c.lead.name, c.enabled).description(format!("Whether {lead} is drawn as {}. Until the game is closed; the switch for good is in PengVIn's Mods tab.", c.lead.name)),
             Row::submenu("Outfit").detail(label(c.lead, &c.glb)).description("Changes at once. Every .glb file in the mod's models folder can be chosen."),
@@ -42,8 +43,13 @@ impl CharacterMenu {
             },
             Row::toggle("Comes along with the wagon", c.companion.wanted).description("While the other lead is played. Needs the horse and cart mod."),
             Row::toggle("Hair, ears and clothes move", viper::skin_slots::PHYSICS.load(std::sync::atomic::Ordering::Relaxed)),
-            Row::toggle("Sits down when bored", crate::temper::SITS.load(std::sync::atomic::Ordering::Relaxed)).description("After a minute and a half of standing about. She gets up at the first touch of the controls."),
-            Row::toggle("Her own small sounds", crate::sounds::VOLUME.load(std::sync::atomic::Ordering::Relaxed) > 0).description("Her boots, the swish of her tail, sitting down, combing. How loud: `sounds` in the settings file."),
+            Row::toggle("Sits down when bored", crate::temper::SITS.load(std::sync::atomic::Ordering::Relaxed)).description(format!("After a minute and a half of standing about. {} gets up at the first touch of the controls.", if he { "He" } else { "She" })),
+            Row::toggle(if he { "His own small sounds" } else { "Her own small sounds" }, crate::sounds::VOLUME.load(std::sync::atomic::Ordering::Relaxed) > 0).description(if he { "His boots, sitting down. How loud: `sounds` in the settings file." } else { "Her boots, the swish of her tail, sitting down, combing. How loud: `sounds` in the settings file." }),
+            if crate::look::HAS_MIAMI.load(std::sync::atomic::Ordering::Relaxed) {
+                Row::toggle("Miami mode", crate::look::MIAMI.load(std::sync::atomic::Ordering::Relaxed)).description("Made for the light down here: shine on the hair, warmer skin, soft shadows. Gone for a moment while it is put on.")
+            } else {
+                Row::action("Miami mode").detail("not with this model").description("There is no .miami.tex and .miami.surf beside this model.")
+            },
         ];
         // (Last: the rows are told apart by their number.)
         if !viper::skin_slots::GESTURES.lock().is_empty() {
@@ -92,8 +98,8 @@ fn models(lead: &Lead) -> Vec<String> {
 }
 
 impl MenuHandler for CharacterMenu {
-    fn open(&mut self, _: &Game<'_>) -> Result<Page> {
-        if glue::menu_elsewhere() {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        if glue::menu_elsewhere() || !self.of.borrow().is_meant(g) {
             return Err(Error::Busy);
         }
         glue::menu_is_open(true);
@@ -107,6 +113,7 @@ impl MenuHandler for CharacterMenu {
             Event::Toggled { page: MAIN, row: 4, on } => self.choose(g, "physics", if on { "true" } else { "false" }),
             Event::Toggled { page: MAIN, row: 5, on } => self.choose(g, "sits", if on { "true" } else { "false" }),
             Event::Toggled { page: MAIN, row: 6, on } => self.choose(g, "sounds", if on { "0.6" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 7, on } => self.choose(g, "miami", if on { "true" } else { "false" }),
             Event::Selected { page: MAIN, row: 1 } => {
                 let lead = self.of.borrow().lead;
                 self.files = models(lead);
@@ -119,7 +126,7 @@ impl MenuHandler for CharacterMenu {
                 page.select(self.faces.iter().position(|e| e.id == face_morph::shown().id).unwrap_or(0));
                 menu.push(page);
             }
-            Event::Selected { page: MAIN, row: 7 } => {
+            Event::Selected { page: MAIN, row: 8 } => {
                 let rows = viper::skin_slots::GESTURES.lock().iter().map(|n| Row::action(n.0.as_str())).collect();
                 menu.push(Page::new(GESTURES, "Gestures", rows));
             }

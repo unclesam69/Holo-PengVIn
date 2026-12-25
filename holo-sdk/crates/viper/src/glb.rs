@@ -1518,7 +1518,7 @@ fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 
 
 /// Computes per-vertex tangents + handedness (`[tx, ty, tz, w]`) from positions, normals, and UVs.
 /// Falls back to an orthonormal basis perpendicular to the normal when UVs are degenerate.
-fn compute_tangents(
+pub(crate) fn compute_tangents(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     uvs: &[[f32; 2]],
