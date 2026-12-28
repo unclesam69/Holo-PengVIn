@@ -220,9 +220,10 @@ pub struct Character {
     pub glb: String,
     scale: f32,
     z_offset: f32,
-    /// toml `play_as`: who the player is turned into, and whether that was done once.
-    play_as: Option<Model>,
-    play_as_begun: bool,
+    /// Test runs only (toml `test_lead`, with `debug`): who the player is turned into. Who is played is the
+    /// game's business: the ped made here is none of the story's leads, and no switch works from it.
+    test_lead: Option<Model>,
+    test_lead_begun: bool,
     invincible: bool,
     no_ragdoll: bool,
     /// The ped last put in the lead's default outfit, the one being dressed (and since when), and whether
@@ -287,8 +288,8 @@ impl Character {
             glb: String::from(lead.glb),
             scale: 1.0,
             z_offset: 0.0,
-            play_as: None,
-            play_as_begun: false,
+            test_lead: None,
+            test_lead_begun: false,
             invincible: false,
             no_ragdoll: false,
             dressed: None,
@@ -457,15 +458,15 @@ impl Character {
         }
     }
 
-    /// `play_as`, the outfit the model needs, and the player's safety for tests.
+    /// `test_lead`, the outfit the model needs, and the player's safety for tests.
     fn keep_player(&mut self, g: &Game<'_>) {
         // Kept on: loading a save (or a story switch) puts the story character back, so the
         // player is switched again whenever it isn't the chosen model, outside cutscenes and loading.
-        if let Some(want) = self.play_as.filter(|_| self.frames % 20 == 0 && crate::natives::world_up() && !g.cutscene_active()) {
+        if let Some(want) = self.test_lead.filter(|_| self.frames % 20 == 0 && crate::natives::world_up() && !g.cutscene_active()) {
             match g.player().and_then(|me| me.entity().model()) {
-                Ok(m) if m.hash() == want.hash() => self.play_as_begun = true,
-                // The other lead with a model of their own: `play_as` only chose who to begin as.
-                Ok(m) if self.play_as_begun && self.has_own_model(m) => {}
+                Ok(m) if m.hash() == want.hash() => self.test_lead_begun = true,
+                // The other lead with a model of their own: `test_lead` only chose who to begin as.
+                Ok(m) if self.test_lead_begun && self.has_own_model(m) => {}
                 Ok(_) => match g.set_player_model(want) {
                     Ok(()) => {
                         viper::log!("playing as {}", model_label(want));
@@ -473,7 +474,7 @@ impl Character {
                     Err(Error::ModelStreaming) => {}
                     Err(e) => {
                         viper::log!("play as {}: {e}", model_label(want));
-                        self.play_as = None;
+                        self.test_lead = None;
                     }
                 },
                 Err(_) => {}
@@ -1131,7 +1132,7 @@ impl Character {
         if self.file_enabled.replace(enabled) != Some(enabled) {
             self.set_enabled(g, enabled);
         }
-        self.play_as = s.get("play_as").and_then(model_of);
+        self.test_lead = s.get("test_lead").filter(|_| debug).and_then(model_of);
         self.invincible = s.get_bool("invincible").unwrap_or(false);
         self.no_ragdoll = s.get_bool("no_ragdoll").unwrap_or(false);
         self.dump = s.get_bool("native_dump").unwrap_or(false);

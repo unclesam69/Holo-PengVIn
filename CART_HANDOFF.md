@@ -69,7 +69,7 @@ Controls: **RightAlt** brings the wagon out or removes it, **E** gets on and off
 - The harness is written over a buffer the last frame may still be drawn from, so it could show a step early and sink into the back. It now gets the last frame's pose. The old timing sank in runs 123 and 125 but not in the side-by-side run 126, so the cause is likely, not proven; run 127 (40 pictures, new timing) shows no sinking. `cart_test_lag = true` alternates old and new every four seconds.
 
 **A model for each lead.** `rules = "jason->glb:KraftJason.glb, lucia->glb:HoloFlow.glb"` is in the live settings (backup in `private/kraft/backup/`).
-- The rule follows whoever is being played. When both leads have a model, `play_as` only picks who to begin as.
+- The rule follows whoever is being played. The mods never switch who that is.
 - Jason wears none of the parts Lucia's install needs. His legs are part 8 and his body part 7, the reverse of hers (`plain_pair` in `native_mesh.rs`). That path also gets a white surface map (`c1c01cc4`); with the grey one his clothes looked like wet leather.
 - The model is fitted to Jason's recorded skeleton: `private/kraft/kraft_jason.py --skeleton private/kraft/jason.log`. It stays in `private/`, out of git.
 - Run 127 changed Lucia to Jason through the settings file. The game's own character selector has not been tried. Known flaw: arms straight up pinch at the armpits.

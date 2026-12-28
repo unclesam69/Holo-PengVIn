@@ -2,7 +2,6 @@
 # [keys] with menu, toggle, status, restore_all or skip_mission = "F9" (menu is L if you say nothing).
 
 [mod]
-play_as = "lucia"
 enabled = true
 from = "lucia"
 to = "glb:HoloTravel.glb"
