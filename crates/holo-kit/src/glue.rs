@@ -408,6 +408,8 @@ impl<D: Def> NativeMod for Glue<D> {
     fn tick(&self, _frame: u32, _dt: f64, _player_ready: bool) {
         // Native calls the mod queued (they only run inside this callback).
         let host_natives = self.host.natives();
+        // SAFETY: on the script thread (this is the mod's tick); these take nothing and answer yes or no.
+        natives::ask_world(|hash| unsafe { host_natives.call::<1>(hash, &[]) }.map(|r| r[0] & 0xff != 0));
         crate::style::ask(&self.host);
         for c in natives::take_queued() {
             if c.hash == natives::SET_VELOCITY {

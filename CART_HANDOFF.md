@@ -10,8 +10,8 @@ own copy of the engine. File names below that start with `model/` mean the old p
 
 | Mod | From the old mod | Sources |
 |---|---|---|
-| `horse-cart` | wagon, horse, driver, the seat beside the driver | `mods/horse-cart/src` (`horse_cart.rs`, `driver.rs`, `gaits.rs`, `cart_hitch.rs`, `draw_spy.rs`, `pair_guard.rs`, new: `passenger.rs`, `api.rs`) |
-| `merchants-road` | trading, purse, music | `mods/merchants-road/src` |
+| `horse-cart` | wagon, horse, driver, the seat beside the driver | `wagon/horse-cart/src` (`horse_cart.rs`, `driver.rs`, `gaits.rs`, `cart_hitch.rs`, `draw_spy.rs`, `pair_guard.rs`, new: `passenger.rs`, `api.rs`) |
+| `merchants-road` | trading, purse, music | `wagon/merchants-road/src` |
 | `holo-player-skin`, `lawrence` | the leads' models, the companion | `mods/*/src` (name, model, lines), `crates/holo-kit/src/character.rs`, `companion.rs` |
 
 - `crates/wagon-api` is all they know of each other: a table of functions of the wagon (`state`, `set_load`,

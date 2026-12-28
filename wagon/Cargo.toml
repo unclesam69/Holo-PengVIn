@@ -1,0 +1,29 @@
+# The horse and cart and the trading game: apart from the character mods, with a catalog of their own.
+# They use the same shared code, `crates/` and `holo-sdk` beside this folder.
+[workspace]
+resolver = "2"
+members = ["horse-cart", "merchants-road"]
+
+[workspace.package]
+edition = "2021"
+license = "LGPL-2.1-or-later"
+publish = false
+
+[workspace.dependencies]
+holo-kit = { path = "../crates/holo-kit" }
+wagon-api = { path = "../crates/wagon-api" }
+viper = { path = "../holo-sdk/crates/viper" }
+viper-rt = { path = "../holo-sdk/crates/viper-rt" }
+pengvin-mod = { path = "../third_party/pengvin-mod" }
+
+# As in the workspace above: a panic must unwind, so that it never crosses into the game.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+strip = true

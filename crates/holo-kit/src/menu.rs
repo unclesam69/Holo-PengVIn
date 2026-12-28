@@ -41,7 +41,6 @@ impl CharacterMenu {
             } else {
                 Row::action("Facial expression").detail("not with this model").description("There are no face shapes (a .morph file) beside this model.")
             },
-            Row::toggle("Comes along with the wagon", c.companion.wanted).description("While the other lead is played. Needs the horse and cart mod."),
             Row::toggle("Hair, ears and clothes move", viper::skin_slots::PHYSICS.load(std::sync::atomic::Ordering::Relaxed)),
             Row::toggle("Sits down when bored", crate::temper::SITS.load(std::sync::atomic::Ordering::Relaxed)).description(format!("After a minute and a half of standing about. {} gets up at the first touch of the controls.", if he { "He" } else { "She" })),
             Row::toggle(if he { "His own small sounds" } else { "Her own small sounds" }, crate::sounds::VOLUME.load(std::sync::atomic::Ordering::Relaxed) > 0).description(if he { "His boots, sitting down. How loud: `sounds` in the settings file." } else { "Her boots, the swish of her tail, sitting down, combing. How loud: `sounds` in the settings file." }),
@@ -51,9 +50,12 @@ impl CharacterMenu {
                 Row::action("Miami mode").detail("not with this model").description("There is no .miami.tex and .miami.surf beside this model.")
             },
         ];
-        // (Last: the rows are told apart by their number.)
+        // (Last: the rows are told apart by their number, and these two by one being a page and the other a switch.)
         if !viper::skin_slots::GESTURES.lock().is_empty() {
             rows.push(Row::submenu("Gestures").description("What to do now. Only standing still, with nothing in hand."));
+        }
+        if crate::character::wagon_there() {
+            rows.push(Row::toggle("Comes along with the wagon", c.companion.wanted).description("While the other lead is played."));
         }
         rows
     }
@@ -109,11 +111,11 @@ impl MenuHandler for CharacterMenu {
     fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
         match event {
             Event::Toggled { page: MAIN, row: 0, on } => self.of.borrow_mut().set_enabled(g, on),
-            Event::Toggled { page: MAIN, row: 3, on } => self.choose(g, "cart_companion", if on { "true" } else { "false" }),
-            Event::Toggled { page: MAIN, row: 4, on } => self.choose(g, "physics", if on { "true" } else { "false" }),
-            Event::Toggled { page: MAIN, row: 5, on } => self.choose(g, "sits", if on { "true" } else { "false" }),
-            Event::Toggled { page: MAIN, row: 6, on } => self.choose(g, "sounds", if on { "0.6" } else { "false" }),
-            Event::Toggled { page: MAIN, row: 7, on } => self.choose(g, "miami", if on { "true" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 3, on } => self.choose(g, "physics", if on { "true" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 4, on } => self.choose(g, "sits", if on { "true" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 5, on } => self.choose(g, "sounds", if on { "0.6" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 6, on } => self.choose(g, "miami", if on { "true" } else { "false" }),
+            Event::Toggled { page: MAIN, row: 7.., on } => self.choose(g, "cart_companion", if on { "true" } else { "false" }),
             Event::Selected { page: MAIN, row: 1 } => {
                 let lead = self.of.borrow().lead;
                 self.files = models(lead);
@@ -126,7 +128,7 @@ impl MenuHandler for CharacterMenu {
                 page.select(self.faces.iter().position(|e| e.id == face_morph::shown().id).unwrap_or(0));
                 menu.push(page);
             }
-            Event::Selected { page: MAIN, row: 8 } => {
+            Event::Selected { page: MAIN, row: 7 } => {
                 let rows = viper::skin_slots::GESTURES.lock().iter().map(|n| Row::action(n.0.as_str())).collect();
                 menu.push(Page::new(GESTURES, "Gestures", rows));
             }

@@ -30,11 +30,18 @@ machine on 2026-12-20; addresses and offsets are for the Xbox build of GTA VI 1.
 Where this section and the older ones differ, this one is right.
 
 **Four mods**, each its own library with its own copy of the engine: `mods/holo-player-skin` (Holo on
-Lucia), `mods/lawrence` (Lawrence on Jason), `mods/horse-cart` (the wagon), `mods/merchants-road` (trading,
+Lucia), `mods/lawrence` (Lawrence on Jason), `wagon/horse-cart` (the wagon), `wagon/merchants-road` (trading,
 music; needs horse-cart). Shared code is in `crates/holo-kit`, and what the mods say to each other in
 `crates/wagon-api` (a versioned C table plus a few PengVIn events). `./install.sh [names]` builds and
 installs. `model/` is the old single mod, kept as an unshipped tool. Engine switches are per library: a mod
 that needs one sets it itself (the wagon needs `NATIVE_ROOM_SCALE` 8, or its mesh is refused).
+
+**Two sources for PengVIn's launcher (2026-12-28).** The user wanted the wagon and the trading apart from the
+characters. The repository's link lists Holo and Lawrence (`catalog.json`); the link with `/tree/master/wagon` lists
+the wagon mods (`wagon/catalog.json`, a workspace of its own). The characters' menu names the wagon only while it is on.
+`./install.sh` alone installs the characters. The launcher builds what `master` has, so **a change reaches the user there
+only with a higher version in `catalog.json`, `mod.toml` and `Cargo.toml` (all three) and a push to `master`**: its other
+test for an update looks at the mod's own folder, not at `crates/` or `holo-sdk/`.
 
 **Exact bones** (`holo-sdk/crates/viper/src/skin_slots.rs`). The game skins a whole character from one list
 of 3x4 matrices, one per skeleton bone that any outfit part names (380 for Lucia), filled in by
@@ -275,6 +282,9 @@ switched on are put back afterwards. Still tell the user, since the graphics car
 - L opens the menu of whoever is played (`Character::is_meant`); `Lead::he` for its wording; `temper::TAILED` keeps him from combing a tail.
 - Moods, dozing, reactions and sounds are the shared code. No gestures, no walk of his own, 8 face shapes.
 - `play_as` in Holo's toml says who a session begins as (`jason` since the user asked to be Lawrence).
+- PengVIn 0.3.3 nightly (04279a08, 2026-12-27) goes straight into the newest save and loads it in 5 to 10 s. `play_as` then gave the player another
+  ped in the middle of the load, and the loading screen never ended (3 of 4 starts). `natives::world_up` now has to say yes first: no loading screen,
+  load scene or player switch, and the picture faded in, for 60 frames. Runs 435 to 437 hang, 439 to 444 load; `private/load-run.sh N` is the check.
 - Tests: `private/law-run.sh N [STEM]`, runs 404 to 410. Not seen: weapons, cars, scenes, dozing, switching leads in the game.
 
 ### The finer models (2026-12-24, night)

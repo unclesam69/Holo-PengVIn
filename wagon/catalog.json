@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "mods": [
+    {
+      "id": "horse-cart",
+      "name": "Horse and Cart",
+      "version": "1.0.1",
+      "author": "unclesam69",
+      "category": "Vehicles",
+      "summary": "RDR2's horse and wagon to drive, for any character. Needs the wagon's own files, which aren't included.",
+      "library": "libhorse_cart.so",
+      "path": "horse-cart",
+      "workspace": true,
+      "hotkeys": "RightAlt",
+      "upstream": "https://github.com/unclesam69/Holo-PengVIn/tree/master/wagon"
+    },
+    {
+      "id": "merchants-road",
+      "name": "Merchant's Road",
+      "version": "1.0.1",
+      "author": "unclesam69",
+      "category": "Gameplay",
+      "summary": "A trading game played from the horse and cart.",
+      "library": "libmerchants_road.so",
+      "path": "merchants-road",
+      "workspace": true,
+      "requires": ["horse-cart"],
+      "hotkeys": "T",
+      "upstream": "https://github.com/unclesam69/Holo-PengVIn/tree/master/wagon"
+    }
+  ]
+}

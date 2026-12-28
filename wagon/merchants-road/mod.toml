@@ -1,5 +1,5 @@
 name = "Merchant's Road"
-version = "1.0.0"
+version = "1.0.1"
 author = "unclesam69"
 description = "Trade from the horse and cart: found posts, buy where a thing is made, sell where it is wanted (T)."
 library = "libmerchants_road.so"

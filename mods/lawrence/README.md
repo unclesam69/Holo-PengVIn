@@ -1,7 +1,6 @@
 # Lawrence
 
-Play as Lawrence in place of Jason in GTA VI's story mode. While you play Lucia and the horse and cart (a
-mod of its own) is out, he comes along and rides beside you.
+Play as Lawrence in place of Jason in GTA VI's story mode.
 
 His model isn't part of the mod. `Lawrence.glb` with its `.tex` and `.morph` (or `KraftJason.*`, as it was before) belongs in
 `~/.local/share/PengVIn/mods/.pengvin/data/lawrence/mods/models/`. If you had `KraftJason.*` in the folder of Holo

@@ -13,8 +13,6 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
   them are kept on updates.
 - Settings are in `viper_model_replacement.toml` in that folder. Hotkeys go in `viper.toml` one
   level up (for example, a `[keys]` section with `skip_mission = "Ctrl+Shift+F9"`). L opens her menu.
-- While you play Jason and the Horse and Cart mod is on, she comes along with the wagon
-  (`cart_companion = false` keeps her at home).
 
 ## Outfits and movement
 

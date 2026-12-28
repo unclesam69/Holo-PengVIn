@@ -59,6 +59,11 @@ pub struct Lead {
 
 static WAGON: Wagon = Wagon::new();
 
+/// Whether the horse and cart is switched on (a mod of its own, not one of the characters').
+pub fn wagon_there() -> bool {
+    WAGON.is_there()
+}
+
 #[derive(Default)]
 struct Mail {
     news: Vec<News>,
@@ -455,8 +460,8 @@ impl Character {
     /// `play_as`, the outfit the model needs, and the player's safety for tests.
     fn keep_player(&mut self, g: &Game<'_>) {
         // Kept on: loading a save (or a story switch) puts the story character back, so the
-        // player is switched again whenever it isn't the chosen model, outside cutscenes.
-        if let Some(want) = self.play_as.filter(|_| self.frames % 20 == 0 && !g.cutscene_active()) {
+        // player is switched again whenever it isn't the chosen model, outside cutscenes and loading.
+        if let Some(want) = self.play_as.filter(|_| self.frames % 20 == 0 && crate::natives::world_up() && !g.cutscene_active()) {
             match g.player().and_then(|me| me.entity().model()) {
                 Ok(m) if m.hash() == want.hash() => self.play_as_begun = true,
                 // The other lead with a model of their own: `play_as` only chose who to begin as.
@@ -1165,12 +1170,11 @@ impl Character {
         self.cam_far = s.get_f32("cam_far").unwrap_or(4.8).clamp(if self.cam_mode == 7 { 0.2 } else { 1.0 }, 200.0);
         self.cam_turn = s.get_f32("cam_turn").unwrap_or(0.0);
         viper::log!(
-            "{}: {} for {}, {}; comes along with a wagon: {}",
+            "{}: {} for {}, {}",
             self.lead.name,
             self.glb,
             model_label(self.lead.model),
-            if self.enabled { "on" } else { "off" },
-            self.companion.wanted
+            if self.enabled { "on" } else { "off" }
         );
         if self.file.reread() {
             let _ = g.notify(&format!("{}: settings applied", self.lead.name));

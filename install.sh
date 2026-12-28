@@ -3,7 +3,8 @@
 #
 #   ./install.sh [MOD...] [folder containing legacy Holo.glb and Holo.tex]
 #
-# MOD: holo-player-skin, lawrence, horse-cart, merchants-road; none or "all" means all four.
+# MOD: holo-player-skin, lawrence; none means both. The wagon mods, horse-cart and merchants-road, are only
+# installed when they are named; "all" means all four.
 # Existing settings are kept, and model files that were changed are backed up before they are replaced.
 # Which mods are on is PengVIn's business: this doesn't change it.
 set -euo pipefail
@@ -26,7 +27,7 @@ for a in "$@"; do
     exit 1
   fi
 done
-[ ${#wanted[@]} -gt 0 ] || wanted=("${all[@]}")
+[ ${#wanted[@]} -gt 0 ] || wanted=(holo-player-skin lawrence)
 has() { [[ " ${wanted[*]} " == *" $1 "* ]]; }
 if has merchants-road && ! has horse-cart && [ ! -f "$mods/horse-cart/mod.toml" ]; then
   echo "merchants-road needs horse-cart, so that is installed too."
@@ -38,10 +39,17 @@ if [ -n "$legacy" ] && ! has holo-player-skin; then
 fi
 
 target=x86_64-unknown-linux-gnu
-packages=()
-for m in "${wanted[@]}"; do packages+=(-p "$m"); done
-(cd "$here" && cargo build --release --locked --target "$target" "${packages[@]}")
-out="${CARGO_TARGET_DIR:-$here/target}/$target/release"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$here/target}"
+# The characters and the wagon mods are workspaces of their own.
+folder() { case "$1" in horse-cart | merchants-road) echo wagon ;; *) echo mods ;; esac; }
+characters=() wagon=()
+for m in "${wanted[@]}"; do
+  if [ "$(folder "$m")" = wagon ]; then wagon+=(-p "$m"); else characters+=(-p "$m"); fi
+done
+build() { (cd "$1" && shift && cargo build --release --locked --target "$target" "$@"); }
+[ ${#characters[@]} -eq 0 ] || build "$here" "${characters[@]}"
+[ ${#wagon[@]} -eq 0 ] || build "$here/wagon" "${wagon[@]}"
+out="$CARGO_TARGET_DIR/$target/release"
 
 install_model() {
   local src="$1" dst="$mods/.pengvin/data/holo-player-skin/mods/models/${1##*/}"
@@ -53,7 +61,7 @@ install_model() {
 }
 
 for m in "${wanted[@]}"; do
-  src="$here/mods/$m"
+  src="$here/$(folder "$m")/$m"
   pkg="$mods/$m"
   data="$mods/.pengvin/data/$m"
   lib="lib${m//-/_}.so"

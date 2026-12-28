@@ -4,13 +4,27 @@
     {
       "id": "holo-player-skin",
       "name": "Holo Player Skin",
-      "version": "1.0.0-beta.2",
+      "version": "1.0.0-beta.3",
       "author": "unclesam69",
       "category": "Characters",
       "summary": "Play as Holo (Spice and Wolf) in place of Lucia in story mode, built into the game's own character mesh.",
       "library": "libholo_player_skin.so",
       "path": "mods/holo-player-skin",
       "workspace": true,
+      "hotkeys": "L",
+      "upstream": "https://github.com/unclesam69/Holo-PengVIn"
+    },
+    {
+      "id": "lawrence",
+      "name": "Lawrence",
+      "version": "1.0.1",
+      "author": "unclesam69",
+      "category": "Characters",
+      "summary": "Play as Lawrence in place of Jason in story mode. Needs his model, which isn't included.",
+      "library": "liblawrence.so",
+      "path": "mods/lawrence",
+      "workspace": true,
+      "hotkeys": "L",
       "upstream": "https://github.com/unclesam69/Holo-PengVIn"
     }
   ]

@@ -1,9 +1,9 @@
-# The four mods and the code they share. `holo-sdk` (the engine) and `model` (the old all-in-one mod,
-# kept as a development tool) are workspaces of their own.
+# The two character mods and the code they share. `wagon` (the horse and cart, and trading), `holo-sdk`
+# (the engine) and `model` (the old all-in-one mod, kept as a development tool) are workspaces of their own.
 [workspace]
 resolver = "2"
 members = ["crates/*", "mods/*"]
-exclude = ["holo-sdk", "model", "third_party", "private", "package", "tools"]
+exclude = ["wagon", "holo-sdk", "model", "third_party", "private", "package", "tools"]
 
 [workspace.package]
 edition = "2021"

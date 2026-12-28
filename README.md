@@ -4,36 +4,42 @@ Native Linux port of [Holo Player Skin](https://github.com/unclesam69/Holo-Playe
 
 ## Install
 
-**From PengVIn's Mod Browser:** add `https://github.com/unclesam69/Holo-PengVIn` as a source, then
-install **Holo Player Skin** and switch it on in the Mods tab. PengVIn builds it from source (Rust
-needed), and the first start installs the bundled HoloFlow model and default settings into the
-mod's data folder. If you installed it before with `./install.sh`, remove
-`~/.local/share/PengVIn/mods/holo-player-skin` first: the browser won't overwrite a hand-installed
-mod.
+**From PengVIn's launcher:** Mods, Browse, Sources, and add
+
+```
+https://github.com/unclesam69/Holo-PengVIn
+```
+
+It lists **Holo Player Skin** and **Lawrence**. Install one and PengVIn builds it from source (it needs Rust)
+and switches it on. When a new version is here, the launcher offers it as an update. The first start puts the
+bundled HoloFlow model and the default settings into the mod's data folder. Models and settings that are
+already there stay as they are.
+
+- While this repository is private, the launcher reads it with your own GitHub sign-in: `gh auth login`, once.
+- The launcher won't overwrite a mod that was put there with `./install.sh`. Remove its folder in
+  `~/.local/share/PengVIn/mods/` first (not the one under `.pengvin/data`, where models and settings are).
 
 **From a checkout:** with PengVIn configured for the Xbox 1.0.2.1 build and Rust installed on Linux
-x86-64, run `./install.sh holo-player-skin` from the repository root, then enable Holo Player Skin in the
-PengVIn launcher. It copies the model files from `mods/holo-player-skin/defaults/models/` and keeps existing
-settings. `./install.sh` alone installs all of the mods below.
+x86-64, run `./install.sh` (or `./install.sh holo-player-skin`) from the repository root, then switch the mods
+on in the PengVIn launcher. It keeps existing settings.
 
 For an older installation, set `to = "glb:HoloFlow.glb"` under `[mod]` in `~/.local/share/PengVIn/mods/.pengvin/data/holo-player-skin/mods/viper_model_replacement.toml`. Use `native_room_scale = 8`, `hair_sway = true`, `hair_physics = false` and `native_helper_weights = false`.
 
 The swap requires compatible outfit parts. Dark patches can appear in shade and hair may clip in some poses. See [port status](PENGVIN_PORT.md) and [technical notes](HANDOFF.md).
 
-## The other mods
-
-Each is a mod of its own that PengVIn switches on and off by itself. They only talk to each other through
-the small interface in `crates/wagon-api`; what they share as code is in `crates/holo-kit`.
+## The mods here
 
 | Mod | What it is | Needs |
 | --- | --- | --- |
 | [holo-player-skin](mods/holo-player-skin/README.md) | Holo in place of Lucia | |
 | [lawrence](mods/lawrence/README.md) | Lawrence in place of Jason | his model, not included |
-| [horse-cart](mods/horse-cart/README.md) | RDR2's horse and wagon, for any character | the wagon's files, not included |
-| [merchants-road](mods/merchants-road/README.md) | trading from the wagon | horse-cart |
 
-`cargo test` in the repository root runs their tests. `model/` is the old all-in-one mod they were made
-from; it isn't shipped.
+The horse and cart and the trading game aren't part of these. They live in [`wagon`](wagon/README.md), with a
+source link of their own, and the characters don't need them.
+
+The shared code is in `crates/holo-kit`; `crates/wagon-api` is how the mods talk to each other. `cargo test` in the
+repository root and in `wagon` runs the tests. `model/` is the old all-in-one mod they were made from; it isn't
+shipped.
 
 ## Credits and rights
 

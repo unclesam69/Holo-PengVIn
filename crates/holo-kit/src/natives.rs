@@ -3,6 +3,7 @@
 //! are queued here and run there (`glue`).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use viper::{ScriptHandle, Vec3};
 
@@ -55,6 +56,36 @@ pub const SET_ENTITY_ROTATION: u64 = 0x0121BBE16337CEB2; // (Entity, Vector3 pit
 pub const SET_VEHICLE_GRAVITY: u64 = 0x588ADBCC60B33179; // (Vehicle, BOOL)
 pub const SET_CONTROL_VALUE_NEXT_FRAME: u64 = 0x045C4FA1175DA798; // (int pad, Hash control, float)
 
+/// Yes while a world is being loaded, or the player is on their way to another one.
+const LOADING: [u64; 3] = [
+    0x6F9A64F38E2B40A7, // GET_IS_LOADING_SCREEN_ACTIVE
+    0x3888A0D530BA20AF, // IS_LOAD_SCENE_ACTIVE
+    0xAD6886E212DF34E0, // IS_PLAYER_SWITCH_IN_PROGRESS
+];
+const IS_SCREEN_FADED_IN: u64 = 0x0430B50DC8065BD9;
+/// Frames in a row the world must have been up: one frame can fall between two parts of a load.
+const SETTLED: u32 = 60;
+
+static UP_FOR: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the world is loaded and on the screen, for a second or so by now. Giving the player another
+/// ped before that leaves the game loading for ever (PengVIn 0.3.3, which loads a save in seconds).
+pub fn world_up() -> bool {
+    UP_FOR.load(Relaxed) >= SETTLED
+}
+
+/// Asks the game about [`world_up`]; `yes` runs a native without arguments, `None` where it is refused.
+/// (Called by the mod's tick, on the script thread.)
+pub fn ask_world(yes: impl Fn(u64) -> Option<bool>) {
+    UP_FOR.store(up_for(UP_FOR.load(Relaxed), yes), Relaxed);
+}
+
+/// A native that can't be asked doesn't hold the player back.
+fn up_for(before: u32, yes: impl Fn(u64) -> Option<bool>) -> u32 {
+    let loading = LOADING.iter().any(|&n| yes(n).unwrap_or(false));
+    if loading || !yes(IS_SCREEN_FADED_IN).unwrap_or(true) { 0 } else { before.saturating_add(1) }
+}
+
 pub fn h(e: ScriptHandle) -> [u64; 2] {
     e.0
 }
@@ -63,3 +94,25 @@ pub fn args(parts: &[&[u64]]) -> Vec<u64> {
     parts.iter().flat_map(|p| p.iter().copied()).collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_world_is_up_only_after_a_stretch_without_loading() {
+        let played = |n: u64| Some(n == IS_SCREEN_FADED_IN);
+        let mut t = 0;
+        for _ in 0..SETTLED - 1 {
+            t = up_for(t, played);
+        }
+        assert!(t < SETTLED);
+        assert_eq!(up_for(t, played), SETTLED);
+        // Each kind of loading, and a dark screen, starts the wait again.
+        for l in LOADING {
+            assert_eq!(up_for(500, |n| Some(n == l || n == IS_SCREEN_FADED_IN)), 0);
+        }
+        assert_eq!(up_for(500, |_| Some(false)), 0);
+        // Nothing can be asked: as if there were nothing to wait for.
+        assert_eq!(up_for(500, |_| None), 501);
+    }
+}
