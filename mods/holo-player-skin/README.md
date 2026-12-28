@@ -20,10 +20,10 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
   finer model.
 - Hair, tail, ears and skirts move if the model has the bones for it (`tools/phys_rig.py` adds them).
   `physics = false` keeps them still, `tail_sway` (degrees, 5) is how much her tail wanders while she stands.
-- `own_style = false` gives her Lucia's way of standing and walking back. Her own needs a clip file
-  (`HoloStyle.anim`) that isn't part of the mod.
-- `own_tail = false` leaves her tail to physics alone. Its own movements need a clip file too
-  (`HoloTail.anim`, not part of the mod); they follow the expression chosen in the menu.
+- `own_style = false` gives her Lucia's way of standing and walking back. Her own is in
+  `HoloStyle.anim`.
+- `own_tail = false` leaves her tail to physics alone. Its own movements are in
+  `HoloTail.anim`; they follow the expression chosen in the menu.
 - `tail_body` (1.3) is how thick the tail's fur is, 1 as modelled.
 - She notices things: her ears turn to voices, engines and sirens, lie flat at gunfire, and her tail's fur stands on
   end when something frightens her. Rain and water soak the tail; she shakes it when she is out of it.
@@ -43,8 +43,8 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
   `HoloStyle.anim` too). She makes some of them by herself when nothing happens.
 - Sitting there she takes her tail on her lap and combs it (`grooms = false`: no). Late at night she yawns more, her ears hang,
   and left sitting she nods off until something loud or a control wakes her (`sleepy = false`: no).
-- Small sounds of her own: boots, the swish of her tail, sitting down, combing. The files aren't part of the mod: `tools/holo_sounds.py`
-  makes them from your own copies of the VR games, into `mods/sounds/holo` in the data folder. Needs `pw-cat` (PipeWire).
+- Small sounds of her own: boots, the swish of her tail, sitting down, combing. The files are in `mods/sounds/holo` in the data folder
+  (`tools/holo_sounds.py` made them). Needs `pw-cat` (PipeWire).
   `sounds = 0.6` is how loud, `sounds = false` or the switch in her menu turns them off; `steps = false` only her steps.
 - Models may bring a relief (`<model>.norm`, a normal map: weave, seams, strands).
 - *Miami mode* in her menu (`miami = true`): a look made for the game's light, with shine on the hair, warmer skin and soft shadows, for

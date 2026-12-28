@@ -71,7 +71,8 @@ for m in "${wanted[@]}"; do
   # Settings: installed once, then left alone so in-game changes stick. The mod's first start copies its
   # own, and takes over what Holo Player Skin had when it was all of this.
   mkdir -p "$pkg/defaults"
-  install -m 0644 "$src"/defaults/*.toml "$pkg/defaults/"
+  # (New files in place of the old: a model there may be the very file the data folder has.)
+  cp -r --remove-destination --reflink=auto "$src/defaults/." "$pkg/defaults/"
   if [ "$m" = holo-player-skin ]; then
     if [ ! -f "$data/mods/viper_model_replacement.toml" ]; then
       install -m 0644 "$src/defaults/viper_model_replacement.toml" "$data/mods/viper_model_replacement.toml"

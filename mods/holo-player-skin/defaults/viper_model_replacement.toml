@@ -5,7 +5,7 @@
 play_as = "lucia"
 enabled = true
 from = "lucia"
-to = "glb:HoloFlow.glb"
+to = "glb:HoloTravel.glb"
 native_mesh = true
 debug = false
 native_multi = true
