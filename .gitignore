@@ -10,7 +10,9 @@ __pycache__/
 !assets/models/HoloFlow.tex
 !assets/models/HoloFlow.hair
 !assets/models/HoloFlow.morph
-# Holo's own files, which her mod ships. (Lawrence, the wagon and the music are never part of the repo.)
+# The characters' own files, which their mods ship. (Only while this repository is private. The wagon and the
+# music are never part of it.)
+!mods/lawrence/defaults/models/Lawrence.*
 !mods/holo-player-skin/defaults/models/HoloFlow.glb
 !mods/holo-player-skin/defaults/models/HoloFlow.tex
 !mods/holo-player-skin/defaults/models/HoloFlow.hair

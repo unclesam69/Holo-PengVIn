@@ -1,6 +1,6 @@
 //! Lawrence in place of Jason: on the player while Jason is played, and along with the wagon while Lucia
-//! is. How that is done is in `holo_kit::character`; here is what is his. His model isn't part of this:
-//! it belongs in the mod's models folder.
+//! is. How that is done is in `holo_kit::character`; here is what is his. His model is in
+//! `defaults/models`, from where the first start copies it.
 
 mod lines;
 

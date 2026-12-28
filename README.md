@@ -12,7 +12,7 @@ https://github.com/unclesam69/Holo-PengVIn
 
 It lists **Holo Player Skin** and **Lawrence**. Install one and PengVIn builds it from source (it needs Rust)
 and switches it on. When a new version is here, the launcher offers it as an update. The first start puts the
-bundled HoloFlow model and the default settings into the mod's data folder. Models and settings that are
+bundled models (HoloFlow, Lawrence) and the default settings into the mod's data folder. Models and settings that are
 already there stay as they are.
 
 - While this repository is private, the launcher reads it with your own GitHub sign-in: `gh auth login`, once.
@@ -32,7 +32,7 @@ The swap requires compatible outfit parts. Dark patches can appear in shade and 
 | Mod | What it is | Needs |
 | --- | --- | --- |
 | [holo-player-skin](mods/holo-player-skin/README.md) | Holo in place of Lucia | |
-| [lawrence](mods/lawrence/README.md) | Lawrence in place of Jason | his model, not included |
+| [lawrence](mods/lawrence/README.md) | Lawrence in place of Jason | |
 
 The horse and cart and the trading game aren't part of these. They live in [`wagon`](wagon/README.md), with a
 source link of their own, and the characters don't need them.

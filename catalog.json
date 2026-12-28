@@ -17,10 +17,10 @@
     {
       "id": "lawrence",
       "name": "Lawrence",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "author": "unclesam69",
       "category": "Characters",
-      "summary": "Play as Lawrence in place of Jason in story mode. Needs his model, which isn't included.",
+      "summary": "Play as Lawrence in place of Jason in story mode.",
       "library": "liblawrence.so",
       "path": "mods/lawrence",
       "workspace": true,

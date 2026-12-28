@@ -4,7 +4,7 @@
 [mod]
 enabled = true
 # His model, in the models folder beside this file, with its .tex and .morph.
-model = "KraftJason.glb"
+model = "Lawrence.glb"
 native_mesh = true
 debug = false
 native_multi = true

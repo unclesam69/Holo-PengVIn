@@ -2,9 +2,9 @@
 
 Play as Lawrence in place of Jason in GTA VI's story mode.
 
-His model isn't part of the mod. `Lawrence.glb` with its `.tex` and `.morph` (or `KraftJason.*`, as it was before) belongs in
-`~/.local/share/PengVIn/mods/.pengvin/data/lawrence/mods/models/`. If you had `KraftJason.*` in the folder of Holo
-Player Skin, the first start takes them over from there.
+The first start puts his model (`Lawrence.glb` and the files beside it) into
+`~/.local/share/PengVIn/mods/.pengvin/data/lawrence/mods/models/`. Other models go there too, and can be chosen under
+*Outfit*. If you had `KraftJason.*` in the folder of Holo Player Skin, it is taken over from there.
 
 **L** opens his menu while you play him, and Holo's while you play her: outfit, facial expressions, sitting down when bored, his own
 small sounds, *Miami mode*. He sits down when he has nothing to do, nods off at night, shows a few beers and starts at shots, as she does.
