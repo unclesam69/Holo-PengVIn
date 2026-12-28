@@ -51,8 +51,11 @@ pub struct Lead {
     pub style: Option<&'static str>,
     /// The movements of their tail, beside the model as well (`viper::chains::Tails`).
     pub tail: Option<&'static str>,
-    /// What the model files of their outfits are called in the menu.
+    /// What the model files of their outfits are called in the menu, the best first.
     pub outfits: &'static [(&'static str, &'static str)],
+    /// The same for models that better ones have replaced. They have a page of their own, with every file no
+    /// one has named.
+    pub deprecated: &'static [(&'static str, &'static str)],
 }
 
 // --- What the other mods say (on another thread than the mod's frame) ------------------------------------
@@ -1460,10 +1463,10 @@ pub fn register(m: &mut Mod, lead: &'static Lead) -> Rc<RefCell<Character>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    static HOLO: Lead = Lead {
+    pub(crate) const HOLO: Lead = Lead {
         he: false,
         name: "Holo",
         model: LUCIA,
@@ -1476,6 +1479,7 @@ mod tests {
         style: None,
         tail: None,
         outfits: &[],
+        deprecated: &[],
     };
 
     #[test]

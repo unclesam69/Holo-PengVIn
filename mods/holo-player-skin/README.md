@@ -16,8 +16,8 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
 
 ## Outfits and movement
 
-- L, then *Outfit*: every model in the mod's `models` folder. Her outfits and Myuri come with the mod, each also as a
-  finer model.
+- L, then *Outfit*: her outfits and Myuri. *Deprecated* on the same page has the older models they
+  replaced, and every other `.glb` in the mod's `models` folder.
 - Hair, tail, ears and skirts move if the model has the bones for it (`tools/phys_rig.py` adds them).
   `physics = false` keeps them still, `tail_sway` (degrees, 5) is how much her tail wanders while she stands.
 - `own_style = false` gives her Lucia's way of standing and walking back. Her own is in

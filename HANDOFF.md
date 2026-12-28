@@ -296,7 +296,9 @@ switched on are put back afterwards. Still tell the user, since the graphics car
 - Relief: `<stem>.norm` / `.miami.norm`, 2048, red to the picture's right, green to its TOP (measured, run 398). `RELIEF_MAP`; the
   vertices carry tangents only for a model that has one; it alone gets smaller copies for afar (`kept_texture(.., true)`).
 - A skirt gives up to 38 % at the front over raised knees (`Chain::long`, `GIVES`, `stretch`), only for models with a relief (`chains::GIVING`).
-- Runs 399 to 403. Not tried with them: cars, bikes, scenes.
+- Runs 399 to 403. Car, dirt bike (all four VR ones, runs 469 to 473, `private/veh.sh N MODEL`) and the opening scene (the dress, run 474): fine.
+- Since 2026-12-28 the four finer VR models are *the* outfits in the menu, without the word finer; the less detailed ones, the MMD models and
+  every file without a name are on its page *Deprecated* (`Lead::deprecated`, the user's wish). The VR games' own had 15,400 to 19,700 triangles.
 
 ### Miami mode (2026-12-24, night)
 

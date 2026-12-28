@@ -27,7 +27,8 @@ static LAWRENCE: Lead = Lead {
     animate: None,
     style: None,
     tail: None,
-    outfits: &[("Merchant", "Lawrence.glb"), ("Merchant (as he was)", "KraftJason.glb")],
+    outfits: &[("Merchant", "Lawrence.glb")],
+    deprecated: &[("Merchant (as he was)", "KraftJason.glb")],
 };
 
 /// The old mod's settings that were for both leads. (Not `rules`, `from`, `to` and `play_as`: those said

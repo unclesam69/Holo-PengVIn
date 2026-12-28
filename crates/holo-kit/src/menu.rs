@@ -15,18 +15,20 @@ const MAIN: u32 = 1;
 const MODELS: u32 = 2;
 const FACES: u32 = 3;
 const GESTURES: u32 = 4;
+const DEPRECATED: u32 = 5;
 
 pub struct CharacterMenu {
     of: Rc<RefCell<Character>>,
-    /// The files on the models page.
+    /// The files on the models page, and on the page of the deprecated ones.
     files: Vec<String>,
+    old: Vec<String>,
     /// The expressions on the faces page: those the model on now can show.
     faces: Vec<&'static Expression>,
 }
 
 impl CharacterMenu {
     pub fn new(of: Rc<RefCell<Character>>) -> Self {
-        Self { of, files: Vec::new(), faces: Vec::new() }
+        Self { of, files: Vec::new(), old: Vec::new(), faces: Vec::new() }
     }
 
     fn main(&self) -> Vec<Row> {
@@ -72,6 +74,13 @@ impl CharacterMenu {
             let rows = match p.id {
                 MAIN => rows,
                 FACES => face_rows(&self.faces),
+                // (Which one is worn. The last row of the outfits is the way to the deprecated ones.)
+                MODELS | DEPRECATED => {
+                    let c = self.of.borrow();
+                    let mut now = outfit_rows(c.lead, if p.id == MODELS { &self.files } else { &self.old }, &c.glb);
+                    now.extend(p.rows.iter().skip(now.len()).cloned());
+                    now
+                }
                 _ => return,
             };
             if p.rows != rows {
@@ -88,15 +97,28 @@ fn face_rows(faces: &[&'static Expression]) -> Vec<Row> {
 
 /// What an outfit is called; a file of the user's own by its name.
 fn label(lead: &Lead, file: &str) -> String {
-    lead.outfits.iter().find(|o| o.1.eq_ignore_ascii_case(file)).map_or_else(|| file.to_string(), |o| o.0.to_string())
+    lead.outfits.iter().chain(lead.deprecated).find(|o| o.1.eq_ignore_ascii_case(file)).map_or_else(|| file.to_string(), |o| o.0.to_string())
 }
 
-/// The model files, the lead's own outfits first.
-fn models(lead: &Lead) -> Vec<String> {
-    let Some(dir) = glue::model_path("").and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
-    let mut v: Vec<String> = dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.to_ascii_lowercase().ends_with(".glb") && !n.starts_with("Cart06")).collect();
-    v.sort_by_key(|n| (lead.outfits.iter().position(|o| o.1.eq_ignore_ascii_case(n)).unwrap_or(usize::MAX), n.to_ascii_lowercase()));
-    v
+/// The model files that are there: the lead's outfits, and the deprecated ones.
+fn models(lead: &Lead) -> (Vec<String>, Vec<String>) {
+    let Some(dir) = glue::model_path("").and_then(|d| std::fs::read_dir(d).ok()) else { return Default::default() };
+    let v = dir.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.to_ascii_lowercase().ends_with(".glb") && !n.starts_with("Cart06")).collect();
+    in_order(lead, v)
+}
+
+/// Both in the order the lead has them in; files without a name there are deprecated too, after the others.
+fn in_order(lead: &Lead, files: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let at = |of: &[(&str, &str)], n: &str| of.iter().position(|o| o.1.eq_ignore_ascii_case(n));
+    let (mut new, mut old): (Vec<_>, Vec<_>) = files.into_iter().partition(|n| at(lead.outfits, n).is_some());
+    new.sort_by_key(|n| at(lead.outfits, n));
+    old.sort_by_key(|n| (at(lead.deprecated, n).unwrap_or(usize::MAX), n.to_ascii_lowercase()));
+    (new, old)
+}
+
+/// The rows for these files, the one that is worn marked.
+fn outfit_rows(lead: &Lead, files: &[String], worn: &str) -> Vec<Row> {
+    files.iter().map(|f| Row::action(label(lead, f)).detail(if f.eq_ignore_ascii_case(worn) { "worn" } else { "" })).collect()
 }
 
 impl MenuHandler for CharacterMenu {
@@ -117,9 +139,16 @@ impl MenuHandler for CharacterMenu {
             Event::Toggled { page: MAIN, row: 6, on } => self.choose(g, "miami", if on { "true" } else { "false" }),
             Event::Toggled { page: MAIN, row: 7.., on } => self.choose(g, "cart_companion", if on { "true" } else { "false" }),
             Event::Selected { page: MAIN, row: 1 } => {
-                let lead = self.of.borrow().lead;
-                self.files = models(lead);
-                let rows = if self.files.is_empty() { vec![Row::action("No models there")] } else { self.files.iter().map(|f| Row::action(label(lead, f))).collect() };
+                let (lead, worn) = { let c = self.of.borrow(); (c.lead, c.glb.clone()) };
+                (self.files, self.old) = models(lead);
+                let mut rows = outfit_rows(lead, &self.files, &worn);
+                if !self.old.is_empty() {
+                    let worn = self.old.iter().any(|f| f.eq_ignore_ascii_case(&worn));
+                    rows.push(Row::submenu("Deprecated").detail(if worn { "worn" } else { "" }).description("Older models that the ones above have replaced, and any other files in the models folder."));
+                }
+                if rows.is_empty() {
+                    rows.push(Row::action("No models there"));
+                }
                 menu.push(Page::new(MODELS, "Outfit", rows));
             }
             Event::Selected { page: MAIN, row: 2 } if face_morph::has_shapes() => {
@@ -141,8 +170,12 @@ impl MenuHandler for CharacterMenu {
                     WISH.store(row as u32 + 1, Relaxed);
                 }
             }
-            Event::Selected { page: MODELS, row } => {
-                if let Some(f) = self.files.get(row) {
+            Event::Selected { page: MODELS, row } if row == self.files.len() && !self.old.is_empty() => {
+                let c = self.of.borrow();
+                menu.push(Page::new(DEPRECATED, "Deprecated", outfit_rows(c.lead, &self.old, &c.glb)));
+            }
+            Event::Selected { page: page @ (MODELS | DEPRECATED), row } => {
+                if let Some(f) = if page == MODELS { &self.files } else { &self.old }.get(row) {
                     self.choose(g, "model", &format!("\"{f}\""));
                     g.notify(&label(self.of.borrow().lead, f))?;
                 }
@@ -166,5 +199,22 @@ impl MenuHandler for CharacterMenu {
             glue::menu_is_open(true);
         }
         self.refresh(menu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outfits_come_in_the_leads_order_and_the_rest_is_deprecated() {
+        let lead = Lead { outfits: &[("Fine", "B.glb"), ("Plain", "A.glb")], deprecated: &[("Old", "Z.glb")], ..crate::character::tests::HOLO };
+        let files = ["test2.glb", "a.glb", "Z.glb", "B.glb", "Test1.glb"].map(String::from).to_vec();
+        let (new, old) = in_order(&lead, files);
+        assert_eq!(new, ["B.glb", "a.glb"]);
+        assert_eq!(old, ["Z.glb", "Test1.glb", "test2.glb"]);
+        assert_eq!([&new[1], &old[0], &old[1]].map(|f| label(&lead, f)), ["Plain", "Old", "Test1.glb"]);
+        // One of the lead's files that isn't there is simply left out.
+        assert_eq!(in_order(&lead, vec!["A.glb".into()]), (vec!["A.glb".to_string()], vec![]));
     }
 }

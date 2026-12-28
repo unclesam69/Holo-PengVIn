@@ -26,18 +26,22 @@ static HOLO: Lead = Lead {
     animate: None,
     style: Some("HoloStyle.anim"),
     tail: Some("HoloTail.anim"),
+    // The models from the VR games, refined.
     outfits: &[
-        ("Travelling clothes", "HoloBest.glb"),
-        ("Travelling clothes, from the VR game", "HoloTravel.glb"),
-        ("White dress and braid", "HoloDress.glb"),
-        ("Bakery, with apron", "HoloBakery.glb"),
-        ("Travelling clothes (older model)", "HoloFlow.glb"),
-        ("Myuri, her daughter", "Myuri.glb"),
-        ("Travelling clothes (finer)", "HoloBestFine.glb"),
-        ("Travelling clothes, VR (finer)", "HoloTravelFine.glb"),
-        ("White dress and braid (finer)", "HoloDressFine.glb"),
-        ("Bakery, with apron (finer)", "HoloBakeryFine.glb"),
-        ("Myuri (finer)", "MyuriFine.glb"),
+        ("Travelling clothes", "HoloTravelFine.glb"),
+        ("White dress and braid", "HoloDressFine.glb"),
+        ("Bakery, with apron", "HoloBakeryFine.glb"),
+        ("Myuri, her daughter", "MyuriFine.glb"),
+    ],
+    // The same in less detail, and those from the MMD model. (About 28 letters fit beside a mark.)
+    deprecated: &[
+        ("Travelling, less detail", "HoloTravel.glb"),
+        ("White dress, less detail", "HoloDress.glb"),
+        ("Bakery, less detail", "HoloBakery.glb"),
+        ("Myuri, less detail", "Myuri.glb"),
+        ("MMD model", "HoloBestFine.glb"),
+        ("MMD model, less detail", "HoloBest.glb"),
+        ("First release", "HoloFlow.glb"),
     ],
 };
 
