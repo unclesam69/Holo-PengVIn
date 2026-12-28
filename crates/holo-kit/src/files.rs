@@ -34,6 +34,18 @@ fn put(from: &Path, to: &Path, link: bool) -> io::Result<()> {
     })
 }
 
+/// Makes `to` another name of the file `from`, or leaves it alone.
+fn share(from: &Path, to: &Path) -> io::Result<()> {
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let _ = fs::remove_file(&part);
+    fs::hard_link(from, &part)?;
+    fs::rename(&part, to).inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })
+}
+
 /// FNV-1a over a file's bytes (to tell whether a seeded file was changed by the user).
 fn file_hash(path: &Path) -> Option<u64> {
     Some(fnv1a_64(&std::fs::read(path).ok()?))
@@ -43,12 +55,29 @@ fn file_hash(path: &Path) -> Option<u64> {
 /// the data folder's `mods/`) into the data folder: a missing file is copied; a file the package
 /// ships a new version of is replaced only if the user left the earlier copy unchanged (recorded
 /// in `mods/.seeded`). Settings are only ever copied when missing.
+///
+/// Big files are linked: the models are there once, not twice, and one that is still the package's own
+/// file needs no reading at the next start.
 pub fn seed_defaults(host: &Host, data: &Path) {
-    use std::fmt::Write as _;
     let src = Path::new(host.mod_dir()).join("defaults");
     let dst = data.join("mods");
+    let copied = seed(&src, &dst, |what| host.log(LogLevel::Warn, &what));
+    if copied > 0 {
+        host.log(LogLevel::Info, &format!("installed {copied} bundled file(s) into {}", dst.display()));
+    }
+}
+
+/// Whether both names are of one and the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+/// [`seed_defaults`] from the folder `src` into `dst`: how many files were new there.
+fn seed(src: &Path, dst: &Path, warn: impl Fn(String)) -> usize {
+    use std::fmt::Write as _;
     if !src.is_dir() {
-        return;
+        return 0;
     }
     let record_path = dst.join(".seeded");
     let record = std::fs::read_to_string(&record_path).unwrap_or_default();
@@ -76,31 +105,38 @@ pub fn seed_defaults(host: &Host, data: &Path) {
     for rel in files {
         let key = rel.to_string_lossy().replace('\\', "/");
         let (from, to) = (src.join(&rel), dst.join(&rel));
+        if let Some(h) = seeded(&key).filter(|_| same_file(&from, &to)) {
+            let _ = writeln!(out, "{h:016x} {key}");
+            continue;
+        }
         let Some(new_hash) = file_hash(&from) else { continue };
         let settings = key.ends_with(".toml");
-        let copy = match file_hash(&to) {
+        let there = file_hash(&to);
+        let copy = match there {
             None => true,
             Some(h) if h == new_hash => false,
             Some(h) => !settings && seeded(&key) == Some(h),
         };
+        if there == Some(new_hash) && !settings && fs::metadata(&from).is_ok_and(|m| m.len() >= BIG) {
+            // The same bytes twice: one file from now on. (Where that can't be, it stays as it is.)
+            let _ = share(&from, &to);
+        }
         if copy {
             if let Some(parent) = to.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            match put(&from, &to, false) {
+            match put(&from, &to, !settings) {
                 Ok(_) => copied += 1,
-                Err(e) => host.log(LogLevel::Warn, &format!("could not install {key}: {e}")),
+                Err(e) => warn(format!("could not install {key}: {e}")),
             }
         }
-        let now = if copy { Some(new_hash) } else { file_hash(&to).filter(|h| *h == new_hash).or(seeded(&key)) };
+        let now = if copy { Some(new_hash) } else { there.filter(|h| *h == new_hash).or(seeded(&key)) };
         if let Some(h) = now {
             let _ = writeln!(out, "{h:016x} {key}");
         }
     }
     let _ = std::fs::write(&record_path, out);
-    if copied > 0 {
-        host.log(LogLevel::Info, &format!("installed {copied} bundled file(s) into {}", dst.display()));
-    }
+    copied
 }
 
 /// What is taken over from the old mod's data folder. Each thing once: what the player deletes or changes
@@ -261,5 +297,46 @@ mod tests {
         assert_eq!(fs::metadata(old.join("mods/models/Cart.glb")).unwrap().len(), BIG + 1);
         assert_eq!(fs::read_to_string(old.join("mods").join(OLD_SETTINGS)).unwrap(), toml);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bundled_files_are_seeded_once_and_the_users_own_are_kept() {
+        let root = std::env::temp_dir().join(format!("holo-seed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("defaults"), root.join("mods"));
+        let big = |b: u8| vec![b; BIG as usize];
+        for d in [src.join("models"), dst.join("models")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for n in ["New", "Same", "Mine"] {
+            fs::write(src.join(format!("models/{n}.tex")), big(1)).unwrap();
+        }
+        fs::write(src.join("a.toml"), "shipped").unwrap();
+        fs::write(dst.join("models/Same.tex"), big(1)).unwrap();
+        fs::write(dst.join("models/Mine.tex"), big(9)).unwrap();
+        fs::write(dst.join("a.toml"), "mine").unwrap();
+        let go = || seed(&src, &dst, |w| panic!("{w}"));
+        assert_eq!(go(), 1);
+        // A new one and an equal one are the package's own file now; what the user changed stays.
+        for n in ["New", "Same"] {
+            assert!(same_file(&src.join(format!("models/{n}.tex")), &dst.join(format!("models/{n}.tex"))), "{n}");
+        }
+        assert_eq!(fs::read(dst.join("models/Mine.tex")).unwrap(), big(9));
+        assert_eq!(fs::read_to_string(dst.join("a.toml")).unwrap(), "mine");
+        let record = fs::read_to_string(dst.join(".seeded")).unwrap();
+        assert_eq!(go(), 0);
+        let sorted = |t: &str| { let mut l: Vec<_> = t.lines().map(str::to_owned).collect(); l.sort(); l };
+        assert_eq!(sorted(&fs::read_to_string(dst.join(".seeded")).unwrap()), sorted(&record));
+        // An update: a whole new package folder. It brings its new file, but not over the user's.
+        fs::remove_dir_all(&src).unwrap();
+        fs::create_dir_all(src.join("models")).unwrap();
+        for n in ["New", "Same", "Mine"] {
+            fs::write(src.join(format!("models/{n}.tex")), big(2)).unwrap();
+        }
+        assert_eq!(fs::read(dst.join("models/New.tex")).unwrap(), big(1));
+        assert_eq!(go(), 2);
+        assert_eq!(fs::read(dst.join("models/Same.tex")).unwrap(), big(2));
+        assert_eq!(fs::read(dst.join("models/Mine.tex")).unwrap(), big(9));
+        let _ = fs::remove_dir_all(&root);
     }
 }

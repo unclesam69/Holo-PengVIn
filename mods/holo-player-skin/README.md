@@ -8,7 +8,7 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
 
 - Switch the mod on here in the **Mods** tab, then start the game. Holo replaces Lucia once your
   save has loaded.
-- The first start installs the bundled HoloFlow model and default settings into the mod's data
+- The first start installs the bundled models and default settings into the mod's data
   folder: `~/.local/share/PengVIn/mods/.pengvin/data/holo-player-skin/mods/`. Your own changes to
   them are kept on updates.
 - Settings are in `viper_model_replacement.toml` in that folder. Hotkeys go in `viper.toml` one
@@ -16,8 +16,8 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
 
 ## Outfits and movement
 
-- L, then *Outfit*: every model in the mod's `models` folder. Only the travelling clothes come with the
-  mod.
+- L, then *Outfit*: every model in the mod's `models` folder. Her outfits and Myuri come with the mod, each also as a
+  finer model.
 - Hair, tail, ears and skirts move if the model has the bones for it (`tools/phys_rig.py` adds them).
   `physics = false` keeps them still, `tail_sway` (degrees, 5) is how much her tail wanders while she stands.
 - `own_style = false` gives her Lucia's way of standing and walking back. Her own needs a clip file

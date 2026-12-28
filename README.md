@@ -12,7 +12,7 @@ https://github.com/unclesam69/Holo-PengVIn
 
 It lists **Holo Player Skin** and **Lawrence**. Install one and PengVIn builds it from source (it needs Rust)
 and switches it on. When a new version is here, the launcher offers it as an update. The first start puts the
-bundled models (HoloFlow, Lawrence) and the default settings into the mod's data folder. Models and settings that are
+bundled models (Holo's outfits, Myuri, Lawrence) and the default settings into the mod's data folder. Models and settings that are
 already there stay as they are.
 
 - While this repository is private, the launcher reads it with your own GitHub sign-in: `gh auth login`, once.

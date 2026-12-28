@@ -19,3 +19,4 @@ __pycache__/
 !mods/holo-player-skin/defaults/models/HoloFlow.morph
 *.anim
 *.ogg
+!mods/holo-player-skin/defaults/models/*

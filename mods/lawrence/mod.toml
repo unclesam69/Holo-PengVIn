@@ -1,5 +1,5 @@
 name = "Lawrence"
-version = "1.0.2"
+version = "1.0.3"
 author = "unclesam69"
 description = "Play as Lawrence in place of Jason in story mode."
 library = "liblawrence.so"

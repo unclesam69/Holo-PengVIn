@@ -4,7 +4,7 @@
     {
       "id": "holo-player-skin",
       "name": "Holo Player Skin",
-      "version": "1.0.0-beta.3",
+      "version": "1.0.0-beta.4",
       "author": "unclesam69",
       "category": "Characters",
       "summary": "Play as Holo (Spice and Wolf) in place of Lucia in story mode, built into the game's own character mesh.",
@@ -17,7 +17,7 @@
     {
       "id": "lawrence",
       "name": "Lawrence",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "author": "unclesam69",
       "category": "Characters",
       "summary": "Play as Lawrence in place of Jason in story mode.",
