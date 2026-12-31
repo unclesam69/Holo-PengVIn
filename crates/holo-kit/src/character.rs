@@ -27,6 +27,14 @@ const PARK_RADIUS: f32 = 4.0;
 /// Frames without anything of them before an outfit comes off, and how many at most until the next is on.
 const VEIL_FRAMES: u32 = 3;
 const VEIL_MOST: u32 = 900;
+/// The same in a scene: someone who takes longer to load is shown as the game has them, until the model can go on.
+const VEIL_SCENE: u32 = 240;
+/// So near the camera (m) the lead gets the model while someone else is played, and so far away they lose it again.
+const GUEST_NEAR: f32 = 45.0;
+const GUEST_FAR: f32 = 90.0;
+/// How long the game has to redo a character whose hair came off, ms; and in a scene, where each moment of it is seen.
+const REDO: u64 = 1500;
+const REDO_SCENE: u64 = 500;
 
 /// Who a character mod puts in whose place.
 pub struct Lead {
@@ -277,6 +285,14 @@ pub struct Character {
     /// Counts down to the first look at the player's skeleton; the model goes in after it.
     probe_in: f32,
     probed: bool,
+    /// Test runs only: `tick_debug_story`.
+    story: (u32, u32),
+    /// The lead beside the camera while someone else is played: in a scene, or along on a mission. The model is on them then.
+    guest: Option<ScriptHandle>,
+    /// Who was hidden for the model to go on, so that it is done once and they can't stay unseen.
+    awaited: Option<ScriptHandle>,
+    /// What the character was made of a frame ago (`native_mesh::outfit_now`), while the model waits to go on.
+    made: Option<u64>,
 }
 
 impl Character {
@@ -332,6 +348,10 @@ impl Character {
             dump: false,
             probe_in: 3.0,
             probed: false,
+            story: (0, 0),
+            guest: None,
+            awaited: None,
+            made: None,
         }
     }
 
@@ -340,6 +360,7 @@ impl Character {
         self.read_mail(&mail);
         self.frames = self.frames.wrapping_add(1);
         self.probe(g, dt);
+        self.find_guest(g);
         self.keep_player(g);
         self.tick_parked(g, dt);
         for note in model_file::take_notes() {
@@ -355,6 +376,10 @@ impl Character {
         }
         if self.probed {
             self.tick_player_mesh(g);
+        }
+        if viper::debug::enabled() && self.frames % 60 == 0 {
+            self.log_scene(g);
+            tick_debug_story(g, &mut self.story.0, &mut self.story.1);
         }
         self.tick_facial(g, dt);
         self.tick_companion(g, mail.news);
@@ -422,15 +447,16 @@ impl Character {
         }
         // Whom the mod's own animations may move.
         let posed = WAGON.state().is_some_and(|s| s.is(wagon_api::DRIVEN | wagon_api::MOUNTING));
-        let me = g.player().ok().filter(|_| self.swap.is_some() && !posed).map_or(0, |me| native_mesh::ped_skeleton(&me));
+        let wearer = self.wearer(g);
+        let me = wearer.as_ref().filter(|_| self.swap.is_some() && !posed).map_or(0, |me| native_mesh::ped_skeleton(me));
         FREE[0].store(me, Relaxed);
         let theirs = self.companion.free_skeleton(g);
         FREE[1].store(theirs, Relaxed);
-        let seen = g.player().ok().filter(|_| self.swap.is_some());
+        let seen = g.player().ok().filter(|_| self.swap.is_some() && self.guest.is_none());
         let skel = seen.as_ref().map_or(0, |me| native_mesh::ped_skeleton(me));
         crate::style::eyes(g, seen.as_ref().map(|me| &**me), skel);
         // Who wears the model just now, for a way of moving of their own.
-        if let Some(p) = g.player().ok().filter(|_| me != 0) {
+        if let Some(p) = wearer.filter(|_| me != 0) {
             crate::style::tick(g, Some(&p));
         } else {
             crate::style::tick(g, self.companion.get(g).filter(|_| theirs != 0).as_ref());
@@ -497,6 +523,60 @@ impl Character {
         }
     }
 
+    /// Who is to wear the model: the player, if the lead is played, and else the one near the camera.
+    fn wearer<'g>(&self, g: &'g Game<'_>) -> Option<Ped<'g>> {
+        let who = match self.guest {
+            Some(h) => h,
+            None => g.player().ok()?.entity().handle().ok()?,
+        };
+        g.entity_from_handle(who).ok()?.as_ped().filter(|p| p.model().is_ok_and(|m| m.hash() == self.lead.model.hash()))
+    }
+
+    /// The game's scenes are often played by people of their own: the lead in the picture isn't the player then. Looks for
+    /// that one, and changes over when it is another.
+    fn find_guest(&mut self, g: &Game<'_>) {
+        let there = self.guest.is_none() || self.wearer(g).is_some();
+        if there && self.frames % 6 != 0 {
+            return;
+        }
+        let Ok(me) = g.player() else { return };
+        let played = me.model().is_ok_and(|m| m.hash() == self.lead.model.hash());
+        // (On the wagon they come along by themselves: `companion`.)
+        let wanted = self.probed && self.enabled && self.native && !played && WAGON.state().is_none() && self.companion.handle().is_none();
+        let mut now = None;
+        if wanted {
+            let cam = g.rendered_camera().position;
+            let mut near: Vec<(f32, ScriptHandle)> = g.peds().iter().filter_map(|p| {
+                let e = p.entity();
+                e.model().ok().filter(|m| m.hash() == self.lead.model.hash())?;
+                let h = e.handle().ok()?;
+                let d = (e.position().ok()? - cam).length();
+                (d.is_finite() && !self.parked.contains(&h) && self.their_companion != Some(h)).then_some((d, h))
+            }).collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let kept = near.iter().find(|n| Some(n.1) == self.guest && n.0 < GUEST_FAR).copied();
+            let first = near.first().filter(|n| n.0 < GUEST_NEAR).copied();
+            now = match (kept, first) {
+                // (Two of them near each other: the first stays, unless the other is clearly the one that is looked at.)
+                (Some(k), Some(f)) if f.0 + 10.0 < k.0 => Some(f.1),
+                (Some(k), _) => Some(k.1),
+                (None, f) => f.map(|f| f.1),
+            };
+        }
+        if now == self.guest {
+            return;
+        }
+        viper::log!("{}: the model is for {}", self.lead.name, match now {
+            Some(_) => "the one in the picture, who isn't played",
+            None if played => "the player again",
+            None => "nobody just now",
+        });
+        self.show(g);
+        self.restore(g);
+        self.guest = now;
+        (self.awaited, self.dress, self.retries, self.retry_at) = (None, None, 0, 0);
+    }
+
     /// Whether the menu key is meant for this one: not while the other lead is played and has a mod of their own for it.
     pub fn is_meant(&self, g: &Game<'_>) -> bool {
         self.their_claim.is_none() || !g.player().and_then(|me| me.model()).is_ok_and(|m| m.hash() == self.lead.other.hash())
@@ -517,9 +597,10 @@ impl Character {
 
     /// Puts the lead in their model's default outfit once per ped.
     fn tick_dress(&mut self, g: &Game<'_>) {
-        let Ok(me) = g.player() else { return };
+        let Some(me) = self.wearer(g) else { return };
         let (Ok(want), Ok(h)) = (me.entity().model(), me.entity().handle()) else { return };
-        if !self.dresses(want) || self.dressed == Some(h) || g.cutscene_active() {
+        // (In a scene only where the model is still to come.)
+        if !self.dresses(want) || self.dressed == Some(h) || self.swap.is_some() && g.cutscene_active() {
             return;
         }
         let now = viper_rt::sys::now_ms();
@@ -715,7 +796,7 @@ impl Character {
     }
 
     /// Looks after the model that is on, whatever the game does with the character's clothes. Whether it is on and
-    /// whole now. `scene`: nothing is built while one plays.
+    /// whole now. `scene`: one plays, and may insist on a costume.
     fn follow(&mut self, g: &Game<'_>, me: &Ped<'_>, dh: usize, scene: bool) -> bool {
         let now = viper_rt::sys::now_ms();
         let Some(swap) = self.swap.as_mut() else { return false };
@@ -763,10 +844,11 @@ impl Character {
         let lost = !self.swap.as_ref().is_some_and(|s| s.can_return(me));
         if !lost && !self.costume.given_up(now) {
             self.tick_costume(g, me);
-        } else if !scene && (lost || self.costume.tries >= 2 && now.saturating_sub(self.costume.last) > LOADS) {
+        } else if lost || !scene && self.costume.tries >= 2 && now.saturating_sub(self.costume.last) > LOADS {
             viper::log!("the model can't be put back on ({}): it is built anew", if lost { "the character's parts are new ones" } else { "another costume" });
             self.show(g);
             self.restore(g);
+            self.awaited = None;
         } else {
             self.show(g);
         }
@@ -790,10 +872,29 @@ impl Character {
         swap.tick_flex(me, viper_rt::sys::now_ms() as u64);
     }
 
-    /// While a scene plays: nothing is built, but what is on is looked after.
+    /// With `debug`: about once a second of a scene, which it is, who of the two leads is there, and what is on them.
+    fn log_scene(&self, g: &Game<'_>) {
+        if !g.cutscene_active() {
+            return;
+        }
+        let scenes: Vec<String> = g.cutscenes().iter().map(|c| format!("{:08x} {:.0}/{:.0} s", c.name_hash, c.time, c.duration)).collect();
+        let me = g.player().ok();
+        let mine = me.as_ref().and_then(|p| p.entity().handle().ok());
+        let leads: Vec<String> = g.peds().iter().filter_map(|p| {
+            let model = p.entity().model().ok().filter(|m| m.hash() == JASON.hash() || m.hash() == LUCIA.hash())?;
+            let id = p.entity().handle().ok()?;
+            let far = me.as_ref().and_then(|m| p.entity().distance_to(&m.entity()).ok()).unwrap_or(-1.0);
+            Some(format!("{}{} {far:.0} m, handler {:x}", model_label(model), if Some(id) == mine { " (player)" } else if Some(id) == self.guest { " (guest)" } else { "" }, native_mesh::ped_draw_handler(&p)))
+        }).collect();
+        viper::log!(
+            "scene: [{}] {}; on: {}, frames waiting {}, hidden {}, tries {}",
+            scenes.join(", "), leads.join(" | "), self.swap.is_some(), self.follow_hold, self.hidden.is_some(), self.costume.tries
+        );
+    }
+
+    /// While a scene plays: what is on is looked after.
     fn tick_scene(&mut self, g: &Game<'_>) {
-        let me = g.player().ok().filter(|me| me.model().is_ok_and(|m| m.hash() == self.lead.model.hash()));
-        let Some(me) = me else {
+        let Some(me) = self.wearer(g) else {
             // Someone else's turn.
             self.show(g);
             self.costume = Costume::default();
@@ -812,28 +913,26 @@ impl Character {
             self.tick_scene(g);
             return self.swap.is_some();
         }
-        if !self.native || !self.enabled || g.cutscene_active() {
+        let scene = g.cutscene_active();
+        if !self.native || !self.enabled {
             self.show(g);
             if self.swap.is_some() && !(self.native && self.enabled) {
                 self.restore(g);
             }
             return self.swap.is_some();
         }
-        let Ok(me) = g.player() else {
+        if self.guest.is_none() && g.player().and_then(|me| me.model()).is_err() {
             return false;
-        };
-        let Ok(cur_model) = me.model() else {
-            return false;
-        };
-        // Someone else is played now.
-        if cur_model.hash() != self.lead.model.hash() {
+        }
+        // Someone else is played now, and the lead isn't about.
+        let Some((me, cur_model)) = self.wearer(g).and_then(|me| { let m = me.model().ok()?; Some((me, m)) }) else {
             self.show(g);
             self.costume = Costume::default();
             if self.swap.is_some() {
                 self.restore(g);
             }
             return false;
-        }
+        };
         let glb_path = self.glb.clone();
         let (scale, z_offset) = (self.scale, self.z_offset);
         let dh = native_mesh::ped_draw_handler(&me);
@@ -867,9 +966,15 @@ impl Character {
             self.show(g);
             return false;
         }
+        // In the middle of a scene the original isn't to be seen until the model is on.
+        let id = me.entity().handle().ok();
+        if scene && id.is_some() && self.awaited != id {
+            self.awaited = id;
+            self.veil(g, &me);
+        }
         // (Something that keeps the new one from coming mustn't leave them unseen.)
         match self.veiled {
-            Some(n) if n < VEIL_MOST => self.veil(g, &me),
+            Some(n) if n < if scene { VEIL_SCENE } else { VEIL_MOST } => self.veil(g, &me),
             Some(_) => self.show(g),
             None => {}
         }
@@ -892,19 +997,34 @@ impl Character {
         if hair::strip(g, &me) > 0 {
             return false;
         }
-        if viper_rt::sys::now_ms().saturating_sub(hair::STRIPPED_AT.load(Relaxed)) < 1500 {
+        if viper_rt::sys::now_ms().saturating_sub(hair::STRIPPED_AT.load(Relaxed)) < if scene { REDO_SCENE } else { REDO } {
             return false;
         }
         // The install rewrites the character's buffers in place while the game may have frames
         // of it in flight on the GPU (old counts with new data read past the buffers: a GPU page
         // fault and the game closing). Draw nothing of the character for a few frames first.
+        // And the outfit has to be all there, and the same for as long: in the middle of being made anew it is no ground to build on.
+        let made = native_mesh::outfit_now(dh);
+        if made.is_none() || made != self.made {
+            if self.install_hold > 0 {
+                viper::log!("the outfit is still being made ({}): waiting", if made.is_some() { "changed" } else { "not all there" });
+            }
+            (self.made, self.install_hold) = (made, 0);
+            // (Nobody is hidden for as long as that takes.)
+            if made.is_none() {
+                if self.veiled.is_none() {
+                    self.show(g);
+                }
+                return false;
+            }
+        }
         if self.install_hold < INSTALL_HOLD_FRAMES {
             self.hide(g, &me);
             self.install_hold += 1;
             return false;
         }
 
-        viper::log!("native_mesh: player is {} ({})", model_label(cur_model), cur_model);
+        viper::log!("native_mesh: {} is {} ({})", if self.guest.is_some() { "the one in the picture" } else { "player" }, model_label(cur_model), cur_model);
         let look = match read_look(&glb_path) {
             Ok(l) => l,
             Err(why) => {
@@ -937,7 +1057,7 @@ impl Character {
                     "'{glb_path}' is built into the character's own mesh and follows the game's animation{}",
                     if note.is_empty() { String::new() } else { format!(" ({note})") }
                 );
-                self.retries = 0;
+                (self.retries, self.awaited) = (0, None);
                 self.outfit_refusals = 0;
                 self.swap = Some(swap);
                 self.swap_key = Some((ped_ptr, glb_path));
@@ -951,7 +1071,7 @@ impl Character {
                 // Something was not in place yet: usually it is on the next try.
                 if unexplained && self.retries < 5 {
                     self.retries += 1;
-                    self.retry_at = viper_rt::sys::now_ms() + 3000;
+                    self.retry_at = viper_rt::sys::now_ms() + if scene { 500 } else { 3000 };
                     viper::log!("the mesh was refused; trying again ({}/5)", self.retries);
                     return false;
                 }
@@ -968,7 +1088,7 @@ impl Character {
                         self.outfit_refusals += 1;
                     }
                     self.retries += 1;
-                    self.retry_at = viper_rt::sys::now_ms() + 3000;
+                    self.retry_at = viper_rt::sys::now_ms() + if scene { 500 } else { 3000 };
                     viper::log!("outfit parts not ready; trying again ({}/20)", self.retries);
                     return false;
                 }
@@ -987,7 +1107,7 @@ impl Character {
         if viper::face_morph::has_shapes() || !self.facial.enabled || self.swap.is_none() || self.facial.effective_pose(self.facial_time).is_neutral() {
             return;
         }
-        if let Ok(me) = g.player() {
+        if let Some(me) = self.wearer(g) {
             self.facial.apply_to_ped(&me, self.facial_time);
         }
     }
@@ -1197,6 +1317,32 @@ impl Character {
     }
 }
 
+/// `debug_native = "story:N"`: the seconds of a scene to be seen (0: it is left to the player).
+static STORY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Called once a second.
+fn tick_debug_story(g: &Game<'_>, scene: &mut u32, quiet: &mut u32) {
+    let seen = STORY.load(Relaxed);
+    if seen == 0 {
+        return;
+    }
+    if g.cutscene_active() {
+        (*scene, *quiet) = (*scene + 1, 0);
+        if *scene >= seen {
+            if let Ok(true) = g.skip_cutscene() {
+                viper::log!("story: the rest of the scene is skipped");
+                *scene = 0;
+            }
+        }
+    } else {
+        (*scene, *quiet) = (0, *quiet + 1);
+        if *quiet >= 20 {
+            *quiet = 0;
+            viper::log!("story: on to what comes next: {:?}", g.skip_mission());
+        }
+    }
+}
+
 /// `debug_native = "ride:..."`: what she is to be put on, as soon as it is loaded.
 static RIDE_WISH: std::sync::Mutex<Option<viper::Model>> = std::sync::Mutex::new(None);
 
@@ -1264,6 +1410,12 @@ fn debug_native(g: &Game<'_>, line: &str) {
     if let Some(n) = line.strip_prefix("gesture:").and_then(|n| n.split('/').next()?.parse::<u32>().ok()) {
         viper::log!("debug_native: gesture {n}, {:?}", viper::skin_slots::GESTURES.lock().get(n as usize));
         viper::skin_slots::WISH.store(n + 1, Relaxed);
+        return;
+    }
+    // `story:N`: plays the story forward by itself: N seconds of each scene, then the rest of it is skipped, and a mission when
+    // no scene has come for a while. `story:0` stops that.
+    if let Some(n) = line.strip_prefix("story:") {
+        STORY.store(n.trim().parse().unwrap_or(0), Relaxed);
         return;
     }
     if let Some(n) = line.strip_prefix("costume:") {

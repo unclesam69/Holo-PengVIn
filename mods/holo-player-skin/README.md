@@ -7,7 +7,8 @@ included. Her face blinks with Lucia's and her mouth opens when Lucia talks or d
 ## Using it
 
 - Switch the mod on here in the **Mods** tab, then start the game. Holo replaces Lucia once your
-  save has loaded. The mod never changes who you play: as Jason you are Jason, until you switch.
+  save has loaded. The mod never changes who you play: as Jason you are Jason, until you switch. When Lucia is with him,
+  in a scene or on a mission, she is Holo there too.
 - The first start installs the bundled models and default settings into the mod's data
   folder: `~/.local/share/PengVIn/mods/.pengvin/data/holo-player-skin/mods/`. Your own changes to
   them are kept on updates.

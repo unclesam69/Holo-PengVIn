@@ -309,6 +309,20 @@ switched on are put back afterwards. Still tell the user, since the graphics car
 - `tools/holo_light.py STEM BAKE OUT` makes both files. BAKE comes from `private/work/light/bake.sh` (short rays, half a minute a model).
 - Pictures in the same lights: `private/light-run.sh N STEM`. Not tried: car headlights.
 
+### The lead in the picture (2026-12-31)
+
+- Reported: in some scenes she was plain Lucia. Seen in the prologue (run 475: the police car, the counsellor): the game has JASON as the
+  player there, and the Lucia in the picture is a ped made for the scene, thousands of metres from him. The mod only knew the player.
+- `Character::find_guest` picks who wears the model: the player if the lead is played, else the lead nearest the CAMERA (45 m, kept up to 90).
+  `wearer` is asked everywhere the player was. One at a time: the engine's physics, face and style are one set per library.
+- Things are built in scenes now (`awaited`: hidden from the start, `REDO_SCENE`). Before, a scene that began without the model stayed so.
+- Tests: `private/scenes.sh N SECONDS SEEN MODS` plays a new game forward by itself (toml `debug_native = "story:12"`); with `debug` the log has
+  a line a second of every scene (`scene:`). Run 475 before; 476 after with Holo alone, 480 with Lawrence as well.
+- Run 477 ended the game: an outfit the game is making anew already says how many parts it has while the pointer to them is still null.
+  `render_data_ptrs` leaves such a one out now, and a model only goes on once `outfit_now` was the same for 8 frames. A lead who isn't near
+  can take 7 s to load; in a scene nobody is hidden for longer than `VEIL_SCENE`.
+- Not seen: scenes after the prologue, missions with both leads side by side. Two of the same lead in one picture: only one gets the model.
+
 ### Scenes and costumes (2026-12-24, night)
 
 - The new game's opening put Lucia in a costume without our parts while `tick_player_mesh` stood still for the scene, but
@@ -317,7 +331,7 @@ switched on are put back afterwards. Still tell the user, since the graphics car
   frame, also in scenes). A list of bones not seen before waits for one such answer (`trusted`).
 - `Character::follow` looks after what is on, in scenes too: finds our parts in the new outfit (`rebind_outfit`), and for a costume without
   them puts on the model's default outfit (`tick_costume`, `Costume`). In scenes nothing is built. If the parts are new ones it is
-  built anew afterwards (`can_return`). She is hidden meanwhile: `hide`/`show` keep the one record of whom.
+  built anew (`can_return`; since 2026-12-31 also while the scene goes on). She is hidden meanwhile: `hide`/`show` keep the one record of whom.
 - So story costumes and bought clothes never show on her.
 - Tests: `debug_native = "costume:N"` (one of Lucia's 272 outfits, `costume:N/scene` as in a scene); a new game on the hidden desktop, see
   runs 383, 384, 386 (`private/soot-run.sh` with KEYS_: esc, down, enter, down, down, enter, enter, enter). Test runs use a copy of the saves.

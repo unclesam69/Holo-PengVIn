@@ -106,7 +106,15 @@ pub fn render_data_ptrs(dh: usize) -> Vec<usize> {
     }
     let rd_render = rd_chk::<usize>(dh + nm::DH_RENDER_DATA_RENDER).unwrap_or(0);
     let rd_main = rd_chk::<usize>(dh + nm::DH_RENDER_DATA_MAIN).unwrap_or(0);
-    let ok = |r: usize| plausible(r) && crate::native_vehicle::is_readable(r, 0x400);
+    // (While the game makes an outfit anew it already says how many parts there are, but they have no place yet: that is
+    // nothing to work with. Read all the same it ended the game, run 477.)
+    let ok = |r: usize| {
+        plausible(r) && crate::native_vehicle::is_readable(r, 0x400) && {
+            let n = rd_chk::<u32>(r + nm::RD_COMP_COUNT).unwrap_or(0) as usize;
+            let entries = rd_chk::<usize>(r + nm::RD_COMP_ENTRIES).unwrap_or(0);
+            n == 0 || plausible(entries) && crate::native_vehicle::is_readable(entries, n.min(MAX_PED_COMPONENTS) * nm::COMP_ENTRY_STRIDE)
+        }
+    };
     if ok(rd_render) {
         out.push(rd_render);
     }
@@ -114,6 +122,28 @@ pub fn render_data_ptrs(dh: usize) -> Vec<usize> {
         out.push(rd_main);
     }
     out
+}
+
+/// What the character behind `dh` is made of just now, as a number: another one as soon as the game makes the outfit anew.
+/// None while it isn't all there.
+pub fn outfit_now(dh: usize) -> Option<u64> {
+    let both = [nm::DH_RENDER_DATA_RENDER, nm::DH_RENDER_DATA_MAIN].map(|o| rd_chk::<usize>(dh + o).unwrap_or(0));
+    let rds = render_data_ptrs(dh);
+    if rds.is_empty() || both.iter().any(|&r| plausible(r) && !rds.contains(&r)) {
+        return None;
+    }
+    let mut sum = 0xcbf2_9ce4_8422_2325u64;
+    for r in rds {
+        let n = rd_chk::<u32>(r + nm::RD_COMP_COUNT)? as usize;
+        let entries = rd_chk::<usize>(r + nm::RD_COMP_ENTRIES)?;
+        if n == 0 {
+            return None;
+        }
+        for v in [r, n, entries].into_iter().chain((0..n.min(MAX_PED_COMPONENTS)).map(|i| rd_chk::<usize>(entries + i * nm::COMP_ENTRY_STRIDE + nm::COMP_DRW_HD).unwrap_or(0))) {
+            sum = (sum ^ v as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    Some(sum)
 }
 
 /// Resolves a native `grcTexture*` pointer from a loaded [`TextureDict`] by name hash
