@@ -2,20 +2,24 @@
 //!
 //! The files are the player's own (`mods/sounds/holo/<class>_<n>.wav` in the mod's data folder, made by
 //! `tools/holo_sounds.py`; none are shipped); without them she is silent. One thread mixes what is asked for and
-//! hands it to the desktop's own player (`pw-cat`), so nothing here touches the game's audio. The game's threads only
+//! hands it to the desktop ([`player`]), so nothing here touches the game's audio. The game's threads only
 //! leave a note in a short queue, which is dropped when that is full.
 //!
 //! When something sounds is decided by [`Feet`] and [`Swish`], fed once a frame.
 
+#[cfg_attr(windows, path = "player_windows.rs")]
+#[cfg_attr(unix, path = "player_linux.rs")]
+mod player;
+
 use std::f32::consts::FRAC_PI_4;
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::io;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use player::Player;
 
 /// toml `sounds`: how loud, in thousandths. 0 is off: no process, no files read.
 pub static VOLUME: AtomicU32 = AtomicU32::new(600);
@@ -379,97 +383,9 @@ fn limit(x: f32) -> f32 {
 const IDLE: Duration = Duration::from_secs(15);
 /// After a failure it is left alone for this long.
 const AGAIN: Duration = Duration::from_secs(30);
-/// What waits in the pipe is heard that much later: two pages are 43 ms at most.
-const PIPE: i32 = 8192;
-/// Nothing taken for this long (ms): it hangs.
-const STUCK: i32 = 2000;
-
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-extern "C" {
-    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    fn poll(fds: *mut PollFd, n: u64, timeout: i32) -> i32;
-    fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
-}
-
-/// Writing to a player that has died must be an error here, not the end of the game.
-fn no_sigpipe() {
-    const SIG_BLOCK: i32 = 0;
-    const SIGPIPE: u32 = 13;
-    let mut set = [0u64; 16];
-    set[0] = 1 << (SIGPIPE - 1);
-    // SAFETY: a signal set is 128 bytes on Linux; only this thread's mask changes.
-    unsafe { pthread_sigmask(SIG_BLOCK, &set, core::ptr::null_mut()) };
-}
-
-struct Player {
-    child: Child,
-    pipe: Option<ChildStdin>,
-}
-
-impl Player {
-    /// Starts it from the mixer's own thread: it ends with that (`pdeathsig`), however the game ends.
-    fn start(more: &[&str]) -> io::Result<Self> {
-        const F_SETPIPE_SZ: i32 = 1031;
-        let mut child = Command::new("setpriv")
-            .args(["--pdeathsig", "TERM", "pw-cat", "--playback", "--raw", "--format", "s16", "--rate", "48000", "--channels", "2"])
-            .args(["--latency", "30ms", "--media-role", "Game"])
-            .args(more)
-            .arg("-")
-            .env_remove("LD_PRELOAD")
-            .env_remove("LD_LIBRARY_PATH")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let pipe = child.stdin.take();
-        if let Some(p) = &pipe {
-            // SAFETY: our own end of the pipe.
-            unsafe { fcntl(p.as_raw_fd(), F_SETPIPE_SZ, PIPE) };
-        }
-        Ok(Self { child, pipe })
-    }
-
-    /// Waits until there is room: that is the mixer's clock.
-    fn write(&mut self, block: &[[f32; 2]; BLOCK]) -> io::Result<()> {
-        const POLLOUT: i16 = 4;
-        let pipe = self.pipe.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-        let mut fd = PollFd { fd: pipe.as_raw_fd(), events: POLLOUT, revents: 0 };
-        // SAFETY: one descriptor, ours.
-        if unsafe { poll(&mut fd, 1, STUCK) } == 0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        let mut bytes = [0; BLOCK * 4];
-        for (b, x) in bytes.chunks_exact_mut(2).zip(block.iter().flatten()) {
-            b.copy_from_slice(&((x * 32767.0).round() as i16).to_le_bytes());
-        }
-        pipe.write_all(&bytes)
-    }
-}
-
-impl Drop for Player {
-    fn drop(&mut self) {
-        // The end of its input: it plays what it has and leaves.
-        self.pipe = None;
-        for _ in 0..25 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// The mixer's thread: asleep until something is to be heard, then in step with the player.
 fn serve(notes: &Receiver<Note>, bank: Bank) {
-    no_sigpipe();
+    player::prepare_thread();
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64);
     let mut mixer = Mixer::new(bank, seed);
     let (mut again, mut told) = (None::<Instant>, false);
@@ -485,7 +401,7 @@ fn serve(notes: &Receiver<Note>, bank: Bank) {
         again = done.is_err().then(|| Instant::now() + AGAIN);
         if let (Err(e), false) = (done, told) {
             told = true;
-            viper::log!("sounds: pw-cat does not play: {e}");
+            viper::log!("sounds: the desktop does not play them: {e}");
         }
     }
 }
@@ -880,9 +796,23 @@ mod tests {
         assert!(loud(0, 0) > 2.0 * loud(1, 0) && loud(1, 540) > loud(0, 540));
     }
 
+    /// Silence, at the pace of the device: 60 blocks take 0.6 s, less those it keeps ready.
+    #[cfg(windows)]
+    #[test]
+    fn the_device_sets_the_pace() {
+        player::prepare_thread();
+        // (A computer without sound.)
+        let Ok(mut p) = Player::start(&[]) else { return };
+        let since = Instant::now();
+        assert!((0..60).all(|_| p.write(&[[0.0; 2]; BLOCK]).is_ok()));
+        let took = since.elapsed().as_secs_f32();
+        assert!((0.3..1.5).contains(&took), "{took}");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_player_that_dies_or_is_missing_is_an_error_and_no_more() {
-        no_sigpipe();
+        player::prepare_thread();
         // (It refuses the word and leaves.)
         let Ok(mut p) = Player::start(&["--no-such-word"]) else { return };
         let failed = (0..2000).any(|_| p.write(&[[0.0; 2]; BLOCK]).is_err());

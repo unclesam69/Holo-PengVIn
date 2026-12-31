@@ -167,7 +167,7 @@ impl Apply {
     }
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted")))]
 mod imp {
     use super::*;
     use core::ptr::read_volatile;
@@ -430,7 +430,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted"))))]
 mod imp {
     use super::*;
     pub fn list() -> Option<Vec<Language>> {

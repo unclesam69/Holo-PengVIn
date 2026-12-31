@@ -68,9 +68,30 @@ pub fn seed_defaults(host: &Host, data: &Path) {
 }
 
 /// Whether both names are of one and the same file.
+#[cfg(unix)]
 fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+/// Whether both names are of one and the same file.
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+
+    /// `BY_HANDLE_FILE_INFORMATION`: attributes, three times, volume, size, links, index.
+    type Info = [u32; 13];
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(file: *mut core::ffi::c_void, out: *mut Info) -> i32;
+    }
+    let id = |p: &Path| -> Option<[u32; 3]> {
+        let f = fs::File::open(p).ok()?;
+        let mut i: Info = [0; 13];
+        // SAFETY: an open file and room for what the system writes.
+        (unsafe { GetFileInformationByHandle(f.as_raw_handle().cast(), &mut i) } != 0).then_some([i[7], i[11], i[12]])
+    };
+    matches!((id(a), id(b)), (Some(a), Some(b)) if a == b)
 }
 
 /// [`seed_defaults`] from the folder `src` into `dst`: how many files were new there.

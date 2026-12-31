@@ -1326,6 +1326,11 @@ site!(
 site!(
     /// `sgaBuffer* sgaBuffer::Create(u32 elemCount, u32 elemStride, u32 memType, const SgaBufferInitData* init, u32 flags, u8 a6, u8 fmt1, u8 fmt2, const char* name)`.
     SGA_BUFFER_CREATE, 0x006E_BAA0, [0x41 0x57 0x41 0x56 0x41 0x55 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x58]);
+site!(
+    /// `sgaBuffer* CreateCompact(u32 count, u32 stride, u32 kind, const Init*, u32 bind, u8 class)`: a buffer
+    /// as models have them. It chooses the view by what the buffer is bound as (vertices, indices, raw
+    /// words), and asks for no unordered access, as [`SGA_BUFFER_CREATE`] always does.
+    SGA_BUFFER_CREATE_COMPACT, 0x011B_F2E0, [0x41 0x57 0x41 0x56 0x41 0x54 0x56 0x57 0x55 0x53 0x48 0x83 0xec 0x40]);
 
 /// Native RAGE9 ped drawable, geometry, meshlet, shader, and skeleton offsets.
 pub mod native_mesh {

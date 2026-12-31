@@ -36,13 +36,25 @@ pub const fn hash(name: &str) -> u32 {
 /// The largest side a runtime texture may have.
 pub const MAX_SIZE: u32 = 4096;
 
-/// Whether [`dds_rgba`] adds a full mip chain (box-filtered halves down to 1x1), so thin lines
-/// don't break up at a distance.
+/// Whether [`dds_rgba`] adds a mip chain (box-filtered halves, as far as [`mip_levels`] goes), so thin
+/// lines don't break up at a distance.
 pub static DDS_MIPS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// An uncompressed 32-bit DDS file of `rgba` (`width * height * 4` bytes, rows top to bottom).
 pub fn dds_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     dds(width, height, rgba, DDS_MIPS.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// How many levels a picture can have. The game's loader goes from one level to the next by whole tiles of 32 x 32
+/// pixels: behind a level that doesn't fill its tiles it reads the wrong place (and EngineHook refuses to).
+/// So that level is the last: 16 x 16 of a square picture.
+fn mip_levels(mut width: u32, mut height: u32) -> u32 {
+    let mut n = 1;
+    while width.max(height) > 1 && width % 32 == 0 && height % 32 == 0 {
+        (width, height) = ((width / 2).max(1), (height / 2).max(1));
+        n += 1;
+    }
+    n
 }
 
 /// `mips`: with smaller copies of itself for afar.
@@ -54,7 +66,7 @@ fn dds(width: u32, height: u32, rgba: &[u8], mips: bool) -> Result<Vec<u8>> {
     if rgba.len() != size {
         return Err(Error::InvalidArgument("pixels must be width * height * 4 bytes (RGBA)"));
     }
-    let levels = if mips { 32 - width.max(height).leading_zeros() } else { 1 };
+    let levels = if mips { mip_levels(width, height) } else { 1 };
     let mut out = Vec::with_capacity(128 + size * 4 / 3 + 64);
     let put = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
     out.extend_from_slice(b"DDS ");
@@ -390,6 +402,15 @@ mod tests {
         assert_eq!(&f[128..], &px);
         assert!(dds_rgba(2, 2, &px).is_err());
         assert!(dds_rgba(0, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn levels_end_where_the_game_would_misread_them() {
+        assert_eq!([(4096, 4096), (1024, 1024), (64, 64), (32, 32), (16, 16), (1, 1)].map(|(w, h)| mip_levels(w, h)), [9, 7, 3, 2, 1, 1]);
+        // The narrow side counts: 2048 x 512 goes down to 64 x 16.
+        assert_eq!((mip_levels(2048, 512), mip_levels(100, 64)), (6, 1));
+        let f = dds(64, 32, &[7; 64 * 32 * 4], true).unwrap();
+        assert_eq!((f[28], f.len()), (2, 128 + 64 * 32 * 4 + 32 * 16 * 4));
     }
 
     #[test]

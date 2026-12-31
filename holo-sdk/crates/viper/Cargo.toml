@@ -8,3 +8,7 @@ repository.workspace = true
 
 [dependencies]
 viper-rt = { path = "../viper-rt" }
+
+[features]
+# See `viper-rt`.
+hosted = ["viper-rt/hosted"]

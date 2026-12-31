@@ -27,6 +27,8 @@ For an older installation, set `to = "glb:HoloFlow.glb"` under `[mod]` in `~/.lo
 
 The swap requires compatible outfit parts. Dark patches can appear in shade and hair may clip in some poses. See [port status](PENGVIN_PORT.md) and [technical notes](HANDOFF.md).
 
+**On Windows:** with EngineHook instead of PengVIn, see [enginehook](enginehook/README.md).
+
 ## The mods here
 
 | Mod | What it is | Needs |

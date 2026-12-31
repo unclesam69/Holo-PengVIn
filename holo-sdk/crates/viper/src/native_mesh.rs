@@ -38,6 +38,12 @@ unsafe fn wr<T: Copy>(addr: usize, val: T) {
     core::ptr::write_unaligned(addr as *mut T, val);
 }
 
+/// Where the CPU reads what is in the game's buffer `record`: its own pointer, or the host's copy where
+/// that names memory of the graphics card (EngineHook). 0: nowhere.
+pub(crate) unsafe fn content_of(record: usize) -> usize {
+    viper_rt::win32::buffer_content(record).unwrap_or_else(|| rd::<usize>(record + nm::SGA_BUF_CPU_PTR))
+}
+
 /// 32-bit Jenkins one-at-a-time (JOAAT) hash of `s`, ASCII-lowercased first.
 pub const fn joaat_lower(s: &str) -> u32 {
     let bytes = s.as_bytes();
@@ -764,7 +770,7 @@ pub fn inspect_geometry(geom: usize) -> Option<GeometryDesc> {
             (
                 rd::<u32>(vb + nm::VB_VERT_COUNT),
                 rd::<u16>(vb + nm::VB_STRIDE) & 0xFFF,
-                rd::<usize>(vb + nm::VB_GPU_ADDR),
+                content_of(vb),
             )
         } else {
             (0, 0, 0)
@@ -1189,7 +1195,7 @@ impl SoaTemplate {
             return None;
         }
         let vcl = rd::<usize>(vb + nm::VB_CHANNEL_LAYOUT);
-        let vb_cpu = rd::<usize>(vb + nm::VB_GPU_ADDR);
+        let vb_cpu = content_of(vb);
         if !plausible(vcl) || !plausible(vb_cpu) {
             return None;
         }
@@ -2310,6 +2316,22 @@ pub unsafe fn create_sga_buffer_from_template(
     Some(buf)
 }
 
+/// A buffer of the same kind as `template` with `data` in it, made as the game makes a model's: without
+/// unordered access, so that it stays memory the CPU writes, and with the view its kind has.
+///
+/// # Safety
+/// `template` must be a live `sgaBuffer*` (or `grcVertexBuffer*`).
+unsafe fn create_model_buffer(template: usize, data: &[u8]) -> Option<usize> {
+    type Create = unsafe extern "win64" fn(u32, u32, u32, *const SgaBufferInitData, u32, u8) -> usize;
+    let kind = rd::<u16>(template + nm::SGA_BUF_TYPE_FMT);
+    let bind = rd::<u16>(template + nm::SGA_BUF_FLAGS) as u32;
+    let init = SgaBufferInitData { src_data: data.as_ptr(), src_size: data.len(), existing_ptr: 0, pad: [0; 2] };
+    let create: Create = core::mem::transmute(game_addr(g::SGA_BUFFER_CREATE_COMPACT.rva));
+    let made = create((data.len() / 4) as u32, 4, (kind & 3) as u32, &init, bind, ((kind >> 3) & 3) as u8);
+    let whole = plausible(made) && plausible(rd::<usize>(made + nm::SGA_BUF_GPU_ADDR)) && plausible(rd::<usize>(made + nm::SGA_BUF_VIEW));
+    whole.then_some(made)
+}
+
 /// `*(render data + this)`: where each part's bone tables begin, see `NativePedMeshSwap::far_tables`.
 const RD_TABLE_STARTS: usize = 0xA0;
 /// How many of the skeleton's bones each of the four levels needs (`u32`s).
@@ -2455,6 +2477,57 @@ fn piece_again(owner: usize, len: usize, flags: u64) -> Option<(usize, usize, us
     Some((m.at, m.backing, m.room))
 }
 
+/// The most a library takes for pieces where they are ordinary buffers of the graphics card.
+const NATIVE_PIECES_MAX: usize = 192 << 20;
+
+/// A private buffer with `data` where the game's buffers are the card's own: one the game makes like
+/// `template`, with its own views, which the CPU writes and the card reads. Pieces are used again as
+/// elsewhere, so an outfit costs its memory once.
+unsafe fn native_piece(template: usize, data: &[u8], owner: usize, exact: bool) -> Option<usize> {
+    let len = data.len();
+    if len == 0 || len > 16 << 20 {
+        crate::log!("native_mesh: private buffer refused: {len} bytes of data");
+        return None;
+    }
+    let room = if exact { (len + 255) & !255 } else { piece_room(len) };
+    // Its shape: what it is bound as, and its kind.
+    let shape = rd::<u16>(template + nm::SGA_BUF_TYPE_FMT) as u64 | (rd::<u16>(template + nm::SGA_BUF_FLAGS) as u64) << 16;
+    let used = piece_again(owner, len, shape);
+    let (at, buffer, room) = match used {
+        Some((at, buffer, room)) => (at, buffer, room),
+        None => {
+            let taken: usize = PRIVATE_MEMORY.lock().iter().map(|m| m.room).sum();
+            if taken + room > NATIVE_PIECES_MAX {
+                crate::log!("native_mesh: no more memory for {room} bytes, {taken} in use");
+                return None;
+            }
+            let mut whole = alloc::vec![0u8; room];
+            whole[..len].copy_from_slice(data);
+            let Some(buffer) = create_model_buffer(template, &whole) else {
+                crate::log!("native_mesh: the game made no buffer of {room} bytes (shape {shape:#x})");
+                return None;
+            };
+            let at = rd::<usize>(buffer + nm::SGA_BUF_CPU_PTR);
+            PRIVATE_MEMORY.lock().push(Piece { owner, at, room, flags: shape, backing: buffer, since: 0 });
+            (at, buffer, room)
+        }
+    };
+    if !plausible(at) || !crate::native_vehicle::is_writable(at, room) {
+        crate::log!("native_mesh: the buffer {buffer:#x} of {room} bytes can't be written at {at:#x}");
+        return None;
+    }
+    if used.is_some() {
+        core::ptr::copy_nonoverlapping(data.as_ptr(), at as *mut u8, len);
+        core::ptr::write_bytes((at + len) as *mut u8, 0, room - len);
+    }
+    crate::log!(
+        "native_mesh: private buffer of {room} bytes for {len}, shape {shape:#x}, CPU {at:#x}, GPU {:#x} ({})",
+        rd::<usize>(buffer + nm::SGA_BUF_GPU_ADDR),
+        if used.is_some() { "used again" } else { "new" }
+    );
+    Some(buffer)
+}
+
 /// Copies `drw` down to LOD0 model 0's geometry 0 into session-owned memory and gives the copy
 /// new GPU buffers for `built` (vertices) and `md` (meshlets), as big as they need to be (up to
 /// 16 MiB, when `native_room_scale` > 1). `vb_obj` and `md_buf` are the original geometry's vertex
@@ -2540,6 +2613,9 @@ unsafe fn private_mesh_in(dst:usize,drw:usize,model:usize,gi:usize,keep_slots:bo
     // Keep both private resources at their full original lengths and use the
     // matching placed view shapes. Only touch records owned by these new buffers.
     let make=|template:usize,data:&[u8]|->Option<usize>{
+        if viper_rt::win32::native_buffers() {
+            return native_piece(template,data,dst,keep_slots);
+        }
         let orig_len=rd::<u32>(template+nm::SGA_BUF_ELEM_COUNT) as usize*4;
         // Bigger than the original only when native_room_scale allows it.
         let len=if data.len()>orig_len && room_scale()>1.0 {(data.len()+255)&!255} else {orig_len};
@@ -2666,7 +2742,9 @@ unsafe fn private_mesh_in(dst:usize,drw:usize,model:usize,gi:usize,keep_slots:bo
     for (buf,bytes) in [(v,built.bytes.as_slice()),(b,md)] {
         let cpu=rd::<usize>(buf+nm::SGA_BUF_CPU_PTR);
         let gpu=rd::<usize>(buf+nm::SGA_BUF_GPU_ADDR);
-        if !crate::native_vehicle::is_readable(cpu,bytes.len()) || core::slice::from_raw_parts(cpu as *const u8,bytes.len())!=bytes {
+        // (Memory of the card is slow to read: there its beginning has to do.)
+        let look=if viper_rt::win32::native_buffers() {bytes.len().min(4096)} else {bytes.len()};
+        if !crate::native_vehicle::is_readable(cpu,bytes.len()) || core::slice::from_raw_parts(cpu as *const u8,look)!=&bytes[..look] {
             crate::log!("native_mesh: the new buffer at {cpu:#x} does not read back");
             return None;
         }
@@ -2987,7 +3065,7 @@ fn host_buffer_room(vcl: usize, gd: &GeometryDesc) -> (usize, usize, usize) {
             vb_len = vb_len.max(off + st * n0);
         }
     }
-    let md_cpu = unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
+    let md_cpu = unsafe { content_of(gd.meshlet_buf) };
     let md_len = unsafe { rd::<u32>(gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT) } as usize * 4;
     (vb_len, md_len, md_cpu)
 }
@@ -3703,7 +3781,7 @@ impl NativePedMeshSwap {
             }
             end
         };
-        let orig_md_cpu = unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
+        let orig_md_cpu = unsafe { content_of(gd.meshlet_buf) };
         let orig_md_len = unsafe { rd::<u32>(gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT) } as usize * 4;
         // In place: keep the host's own channel offsets and GPU channel table (see `relayout`).
         let built_vb = if NATIVE_IN_PLACE.load(core::sync::atomic::Ordering::Relaxed) && plausible(orig_vb_cpu) {
@@ -7596,7 +7674,7 @@ pub fn vb_reencode_test(ped: &Ped<'_>, stage: u32) {
         }
     }
     if stage == 7 {
-        let md_cpu = unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
+        let md_cpu = unsafe { content_of(gd.meshlet_buf) };
         let w0 = if plausible(md_cpu) { unsafe { rd::<u32>(md_cpu) } } else { 0 };
         let mut hand = [0u32; 256];
         let mut all = [0u32; 256];
@@ -7785,7 +7863,7 @@ pub fn meshlet_rebuild_test(ped: &Ped<'_>, restore: bool) {
         }
     }
     let Some((ci, vcl, gd, n)) = best else { return };
-    let md_cpu = unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
+    let md_cpu = unsafe { content_of(gd.meshlet_buf) };
     if !plausible(md_cpu) || !plausible(gd.vb_gpu_addr) {
         return;
     }
@@ -8059,7 +8137,7 @@ pub fn dump_host_geometry(ped: &Ped<'_>) -> bool {
     }
     out.extend_from_slice(&strides);
     let md_cpu = if plausible(gd.meshlet_buf) {
-        unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) }
+        unsafe { content_of(gd.meshlet_buf) }
     } else {
         0
     };
@@ -8360,7 +8438,7 @@ fn probe_drawable(tag: &str, drw: usize, dump_bytes: bool) {
                     let md_elems = unsafe { rd::<u32>(gd.meshlet_buf + nm::SGA_BUF_ELEM_COUNT) };
                     let md_flags = unsafe { rd::<u16>(gd.meshlet_buf + nm::SGA_BUF_FLAGS) };
                     let md_tf = unsafe { rd::<u16>(gd.meshlet_buf + nm::SGA_BUF_TYPE_FMT) };
-                    let md_cpu = unsafe { rd::<usize>(gd.meshlet_buf + nm::SGA_BUF_CPU_PTR) };
+                    let md_cpu = unsafe { content_of(gd.meshlet_buf) };
                     let md_gpu = gd.meshlet_gpu_addr;
                     let src = if plausible(md_cpu) { md_cpu } else { md_gpu };
                     crate::dlog!(

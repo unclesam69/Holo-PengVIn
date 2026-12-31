@@ -2,7 +2,7 @@
 # (the engine) and `model` (the old all-in-one mod, kept as a development tool) are workspaces of their own.
 [workspace]
 resolver = "2"
-members = ["crates/*", "mods/*"]
+members = ["crates/*", "mods/*", "enginehook/host"]
 exclude = ["wagon", "holo-sdk", "model", "third_party", "private", "package", "tools"]
 
 [workspace.package]
@@ -13,8 +13,9 @@ publish = false
 [workspace.dependencies]
 holo-kit = { path = "crates/holo-kit" }
 wagon-api = { path = "crates/wagon-api" }
-viper = { path = "holo-sdk/crates/viper" }
-viper-rt = { path = "holo-sdk/crates/viper-rt" }
+# (`hosted`: the runtime for a library that a host loads. On Linux it is that anyway.)
+viper = { path = "holo-sdk/crates/viper", features = ["hosted"] }
+viper-rt = { path = "holo-sdk/crates/viper-rt", features = ["hosted"] }
 pengvin-mod = { path = "third_party/pengvin-mod" }
 
 # Every mod is a library of its own with its own copy of the engine: a panic must unwind, so that it

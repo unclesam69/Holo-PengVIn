@@ -16,7 +16,8 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Read};
-use std::os::unix::fs::FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -52,6 +53,24 @@ struct Archive {
 pub struct Voice {
     file: File,
     archives: Vec<Archive>,
+}
+
+/// All of `out` from `at` on, whatever other threads read of the same file.
+#[cfg(unix)]
+fn read_at(file: &File, out: &mut [u8], at: u64) -> io::Result<()> {
+    file.read_exact_at(out, at)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut out: &mut [u8], mut at: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !out.is_empty() {
+        match file.seek_read(out, at)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => (out, at) = (&mut out[n..], at + n as u64),
+        }
+    }
+    Ok(())
 }
 
 fn bad(what: &str) -> io::Error {
@@ -122,7 +141,7 @@ impl Voice {
         for l in a.lines[a.lines.partition_point(|l| l.end() <= start)..].iter().take_while(|l| l.offset < end) {
             let (from, to) = (l.offset.max(start), l.end().min(end));
             new.resize((to - from) as usize, 0);
-            if self.file.read_exact_at(&mut new, l.at + (from - l.offset)).is_ok() {
+            if read_at(&self.file, &mut new, l.at + (from - l.offset)).is_ok() {
                 bytes[(from - start) as usize..(to - start) as usize].copy_from_slice(&new);
                 n += 1;
             }

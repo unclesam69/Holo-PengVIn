@@ -1,0 +1,188 @@
+--- a/apps/enginehook/Cargo.toml
++++ b/apps/enginehook/Cargo.toml
+@@ -91,6 +91,10 @@
+ # `mods/VIrage.asi` beside the program and never plays without it. With
+ # `telemetry` for our own figures. Never the product.
+ camera-bench = []
++# PengVIn's native mods (programs, not files): `enginehook_mods.dll` beside the program loads what is in
++# `native-mods` beside it, and hooks title functions of its own. Not part of the product, whose mods are
++# data files only; without the library or the folder it plays as that does.
++native-mods = []
+ 
+ [lints]
+ workspace = true
+--- a/apps/enginehook/src/main.rs
++++ b/apps/enginehook/src/main.rs
+@@ -26,6 +26,8 @@
+ mod native_host;
+ mod inspect;
+ mod mods;
++#[cfg(all(windows, feature = "native-mods"))]
++mod native_mods;
+ #[cfg(windows)]
+ mod convert;
+ mod d3d12_runtime;
+@@ -386,6 +388,8 @@
+         init_logging();
+         say_data_folder(&config);
+         mods::at_start(&config.data_dir, options.no_mods);
++        #[cfg(all(windows, feature = "native-mods"))]
++        native_mods::leave_out(options.no_mods);
+         play::minimise_console(own_console);
+         enginehook_hle::runtime::set_title_args(options.title_args.clone());
+         return run::run(&ready.exe, false, true, None)
+--- /dev/null
++++ b/apps/enginehook/src/native_mods.rs
+@@ -0,0 +1,141 @@
++//! Seam `run/native-mods` (feature `native-mods`): hands the mapped title to
++//! `enginehook_mods.dll`, which loads PengVIn's native mods (programs that
++//! hook title functions) from the folder `native-mods` beside our program.
++//!
++//! The library is a program of its own (GPL-3.0-or-later). Only its interface
++//! is written here: [`Title`], version 1, and the one call
++//! [`start`] makes when our seams are in and no instruction of the title has
++//! run. It writes its own places then; a place of ours is not the bytes it
++//! expects, so it refuses that one. What it needs of us are three functions:
++//! the title's thread storage, the CPU's address of a buffer's content
++//! (`buffer::cpu_copy`), and our log.
++//!
++//! Without the library or the folder the title runs as in the product.
++
++use std::ffi::c_void;
++use std::os::windows::ffi::OsStrExt as _;
++use std::path::Path;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use enginehook_contract::refusal::{Refusal, Value, stop, stop_with};
++use windows_sys::Win32::Foundation::GetLastError;
++use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
++
++const SEAM: &str = "run/native-mods";
++const LIBRARY: &str = "enginehook_mods.dll";
++const FOLDER: &str = "native-mods";
++/// `enginehook_mods::VERSION`: the interface written here.
++const VERSION: u32 = 1;
++
++const LIBRARY_NOT_LOADED: Refusal = Refusal::new("native-mods-library-not-loaded");
++const EXPORT_MISSING: Refusal = Refusal::new("native-mods-export-missing");
++/// Another version, or a hook of it that could not be written: the title
++/// would run half hooked.
++const NOT_STARTED: Refusal = Refusal::new("native-mods-not-started");
++
++/// `enginehook_mods::Title`.
++#[repr(C)]
++struct Title {
++    size: u32,
++    version: u32,
++    image_base: usize,
++    image_size: u32,
++    timestamp: u32,
++    folder: *const u16,
++    tls_block: extern "C" fn() -> usize,
++    content: unsafe extern "C" fn(record: usize) -> usize,
++    log: unsafe extern "C" fn(level: u8, text: *const u8, len: usize),
++}
++
++const _: () = assert!(size_of::<Title>() == 56);
++
++type Start = unsafe extern "C" fn(title: *const Title) -> i32;
++
++static OFF: AtomicBool = AtomicBool::new(false);
++
++/// `--no-mods`: this start goes without them.
++pub(crate) fn leave_out(no_mods: bool) {
++    OFF.store(no_mods, Ordering::Relaxed);
++}
++
++fn wide(path: &Path) -> Vec<u16> {
++    path.as_os_str().encode_wide().chain(Some(0)).collect()
++}
++
++/// Loads the mods and lets them write their places: our seams are in, and no
++/// instruction of the title has run.
++pub(crate) fn start(base: usize, info: &enginehook_pe::ImageInfo) {
++    let program = std::env::current_exe().ok();
++    let Some(beside) = program.as_deref().and_then(Path::parent) else { return };
++    let (library, folder) = (beside.join(LIBRARY), beside.join(FOLDER));
++    if !library.is_file() || !folder.is_dir() {
++        tracing::info!("native mods: none ({LIBRARY} and {FOLDER} beside the program)");
++        return;
++    }
++    if OFF.load(Ordering::Relaxed) {
++        tracing::info!("native mods: left out of this start (--no-mods)");
++        return;
++    }
++    let name = wide(&library);
++    // SAFETY: a zero-terminated path; the library is never unloaded.
++    let module = unsafe { LoadLibraryW(name.as_ptr()) };
++    if module.is_null() {
++        // SAFETY: no arguments.
++        let error = unsafe { GetLastError() };
++        stop_with(SEAM, LIBRARY_NOT_LOADED, &[("error", Value::U(error.into()))]);
++    }
++    // SAFETY: a loaded library and a zero-terminated name.
++    let Some(export) = (unsafe { GetProcAddress(module, c"enginehook_mods_start".as_ptr().cast()) }) else {
++        stop(SEAM, EXPORT_MISSING)
++    };
++    // SAFETY: the export's signature in every version of the interface, whose
++    // number the call checks first.
++    let begin = unsafe { std::mem::transmute::<*const c_void, Start>(export as *const c_void) };
++    let folder = wide(&folder);
++    let title = Title {
++        size: size_of::<Title>() as u32,
++        version: VERSION,
++        image_base: base,
++        image_size: info.size_of_image,
++        timestamp: info.timestamp,
++        folder: folder.as_ptr(),
++        tls_block,
++        content,
++        log,
++    };
++    // SAFETY: the image is mapped for the life of the process and its code
++    // not yet run; the folder's name outlives the call.
++    let mods = unsafe { begin(&title) };
++    if mods < 0 {
++        stop(SEAM, NOT_STARTED);
++    }
++    println!("native mods    {mods} in use");
++}
++
++extern "C" fn tls_block() -> usize {
++    enginehook_seam::title_tls::block()
++}
++
++/// Where the CPU reads the content of the engine buffer record `record`; 0,
++/// with a line in the log, when it has none that can be read.
++unsafe extern "C" fn content(record: usize) -> usize {
++    let Some(owner) = enginehook_adapter::device::owner().filter(|_| record != 0) else { return 0 };
++    // SAFETY: the caller's live buffer record.
++    match unsafe { enginehook_adapter::buffer::cpu_copy::address(owner, record as *const u8) } {
++        Ok(at) => at,
++        Err(why) => {
++            tracing::warn!("native mods: the buffer record {record:#x} has no content for the CPU ({})", why.name());
++            0
++        }
++    }
++}
++
++unsafe extern "C" fn log(level: u8, text: *const u8, len: usize) {
++    // SAFETY: the caller's text, read during the call.
++    let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(text, len) });
++    match level {
++        0 => tracing::error!("{text}"),
++        1 => tracing::warn!("{text}"),
++        _ => tracing::info!("{text}"),
++    }
++}
+--- a/apps/enginehook/src/run/mod.rs
++++ b/apps/enginehook/src/run/mod.rs
+@@ -375,6 +375,8 @@
+     if let Some(bench) = bench {
+         bench.hand_over(image.base(), image.info().size_of_image);
+     }
++    #[cfg(all(windows, feature = "native-mods"))]
++    crate::native_mods::start(image.base(), image.info());
+     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+     let code = main
+         .join()

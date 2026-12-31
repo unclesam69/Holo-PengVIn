@@ -565,7 +565,7 @@ fn merge_injected(t: &mut KeyTable) {
 fn read_game_keyboard_raw() -> KeyTable {
     use crate::link::game_addr;
     use viper_layout::game::{KEYBOARD_BUFFER, KEYBOARD_CURRENT, KEYBOARD_STATE};
-    let source = pick_source(crate::win32::focused_window().is_some());
+    let source = pick_source(crate::win32::host_input() || crate::win32::focused_window().is_some());
     LAST_SOURCE.store(source as u8, core::sync::atomic::Ordering::Relaxed);
     if source == KeySource::Async {
         return async_table(|vk| crate::win32::async_key_down(i32::from(vk)));

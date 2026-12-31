@@ -1,0 +1,14 @@
+[package]
+name = "enginehook-mods-host"
+description = "Loads PengVIn's native mods into EngineHook on Windows: hooks, script natives, input and events behind the `pengvin-mod` interface."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "enginehook_mods"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pengvin-mod = { workspace = true }

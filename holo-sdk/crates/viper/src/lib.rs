@@ -227,7 +227,7 @@ pub mod __private {
 /// plumbing. It emits the link block, which the PengVIn glue fills from the host, and the two
 /// entries the glue calls on the game's script thread: `__viper_dispatch_early` once at start and
 /// `__viper_dispatch` every frame. `std` supplies the allocator and panic handler.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "hosted"))]
 #[macro_export]
 macro_rules! register {
     ($register:expr $(,)?) => {
@@ -263,7 +263,7 @@ macro_rules! register {
     };
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", feature = "hosted")))]
 #[macro_export]
 macro_rules! register {
     ($register:expr $(,)?) => {

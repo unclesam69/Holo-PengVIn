@@ -293,7 +293,7 @@ pub fn read_game_pad(now_ms: u64) -> PadState {
 pub fn read_xinput_and_bus(now_ms: u64) -> (PadState, u16) {
     let mut out = PadState::default();
     let mut bus = 0u16;
-    if crate::win32::focused_window().is_some() {
+    if crate::win32::host_input() || crate::win32::focused_window().is_some() {
         for user_index in 0..4u32 {
             if let Some(st) = crate::win32::xinput_get_state(user_index) {
                 out.connected = true;
@@ -404,7 +404,7 @@ impl GameDevicePad {
 /// direct source there is: it does not depend on how the runtime hands the game its pad, and it
 /// reads the same while a mod menu disables the game's controls. `None`: not linked into a game
 /// build with these devices, or no pad connected. Connected pads are combined.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted")))]
 pub fn read_game_devices() -> Option<PadState> {
     use viper_layout::game as g;
     if !crate::link::is_linked() {
@@ -449,7 +449,7 @@ pub fn read_game_devices() -> Option<PadState> {
     out
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted"))))]
 pub fn read_game_devices() -> Option<PadState> {
     None
 }
@@ -478,7 +478,7 @@ pub fn gameinput_status() -> &'static str {
 /// DualSense the runtime presents as a pad, a scripted test pad. Unlike the game's controls, it
 /// reads the same while the game's control actions are disabled (an open mod menu disables them),
 /// and unlike XInput it sees every pad the game sees. `None`: no GameInput or no pad reading.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted")))]
 pub fn read_gameinput() -> Option<GameInputGamepad> {
     use core::sync::atomic::AtomicUsize;
     // 0 = not tried, 1 = being created, 2 = ready, 3 = unavailable.
@@ -539,13 +539,13 @@ pub fn read_gameinput() -> Option<GameInputGamepad> {
     }
 }
 
-#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted"))))]
 pub fn read_gameinput() -> Option<GameInputGamepad> {
     None
 }
 
 /// `GameInputCreate`: the game's own import (`GameInput.dll`, ordinal 1), else the loaded module's export.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted")))]
 unsafe fn gameinput_create() -> Option<usize> {
     if crate::link::is_linked() {
         if let Some(f) = import_by_ordinal(crate::link::game_base(), b"gameinput.dll", 1) {
@@ -557,7 +557,7 @@ unsafe fn gameinput_create() -> Option<usize> {
 }
 
 /// The resolved address in `base`'s import table of `dll`'s export `ordinal` (imported by ordinal).
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted")))]
 unsafe fn import_by_ordinal(base: usize, dll: &[u8], ordinal: u16) -> Option<usize> {
     use core::ptr::read_unaligned as rd;
     let pe = base + rd((base + 0x3C) as *const u32) as usize;

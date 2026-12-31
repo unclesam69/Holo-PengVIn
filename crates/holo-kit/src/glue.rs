@@ -256,6 +256,9 @@ unsafe extern "win64" fn refresh(address: u64, len: u64) -> u64 {
     if address == 0 || len == 0 || len > (256 << 20) {
         return 0;
     }
+    if win32::native_buffers() {
+        return (1u64 << 56) | len; // the card reads the very memory that was written
+    }
     let Some(h) = host_ref() else { return 0 };
     let mem = h.memory();
     let mut bytes = vec![0u8; len as usize];
@@ -273,6 +276,42 @@ unsafe extern "win64" fn refresh(address: u64, len: u64) -> u64 {
 /// `HoloSubmitV1`, the fallback overlay picture: these mods draw none.
 unsafe extern "win64" fn submit(_x: u32, _y: u32, _w: u32, _h: u32, _pixels: *const u8, _spans: *const [u32; 3], _count: u32) -> u64 {
     0
+}
+
+/// What only EngineHook's mod host offers, beyond PengVIn's interface: its buffers are the graphics
+/// card's own, so what the game keeps in one has to be asked for.
+mod enginehook {
+    /// `extern "C" fn(record) -> address`, exported by the host's library under this name.
+    #[cfg(windows)]
+    pub fn content() -> Option<fn(usize) -> usize> {
+        use std::sync::OnceLock;
+
+        type Content = unsafe extern "C" fn(usize) -> usize;
+        static ASK: OnceLock<Option<Content>> = OnceLock::new();
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleA(name: *const u8) -> usize;
+            fn GetProcAddress(module: usize, name: *const u8) -> usize;
+        }
+        fn ask(record: usize) -> usize {
+            // SAFETY: the host's function; a record of the game's, as the caller says.
+            ASK.get().copied().flatten().map_or(0, |f| unsafe { f(record) })
+        }
+        let found = ASK.get_or_init(|| {
+            // SAFETY: plain look-ups; the library stays for as long as the game runs.
+            unsafe {
+                let host = GetModuleHandleA(c"enginehook_mods.dll".as_ptr().cast());
+                let f = if host == 0 { 0 } else { GetProcAddress(host, c"enginehook_buffer_content".as_ptr().cast()) };
+                (f != 0).then(|| core::mem::transmute::<usize, Content>(f))
+            }
+        });
+        found.map(|_| ask as fn(usize) -> usize)
+    }
+
+    #[cfg(not(windows))]
+    pub fn content() -> Option<fn(usize) -> usize> {
+        None
+    }
 }
 
 // --- The two game sites VIper's Windows patcher hooked ------------------------------------------------
@@ -361,7 +400,7 @@ pub struct Glue<D: Def> {
 impl<D: Def> Glue<D> {
     fn hook_up(host: &Host) -> Result<(), String> {
         viper::__private::rt::sys::set_debug_sink(log_line);
-        win32::set_host(win32::LinuxHost { key_down, pad, refresh, submit });
+        win32::set_host(win32::LinuxHost { key_down, pad, refresh, submit, content: enginehook::content(), own_input: enginehook::content().is_some() });
         // SAFETY: once, before any dispatch.
         unsafe { fill_link(host, D::link()) };
         EARLY.store(D::early as fn() as usize, Ordering::Release);

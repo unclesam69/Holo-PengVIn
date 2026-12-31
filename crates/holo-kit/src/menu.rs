@@ -36,7 +36,11 @@ impl CharacterMenu {
         let lead = model_label(c.lead.model);
         let he = c.lead.he;
         let mut rows = vec![
-            Row::toggle(c.lead.name, c.enabled).description(format!("Whether {lead} is drawn as {}. Until the game is closed; the switch for good is in PengVIn's Mods tab.", c.lead.name)),
+            Row::toggle(c.lead.name, c.enabled).description(format!("Whether {lead} is drawn as {}. Until the game is closed; {}.", c.lead.name, if viper_rt::win32::host_input() {
+                "EngineHook's own play.cmd always starts without mods"
+            } else {
+                "the switch for good is in PengVIn's Mods tab"
+            })),
             Row::submenu("Outfit").detail(label(c.lead, &c.glb)).description("Changes at once. Every .glb file in the mod's models folder can be chosen."),
             if face_morph::has_shapes() {
                 Row::submenu("Facial expression").detail(face_morph::shown().label).description("Stays until another is chosen. Blinking and talking go on.")

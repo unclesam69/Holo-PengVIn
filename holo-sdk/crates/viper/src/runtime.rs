@@ -28,6 +28,10 @@ use viper_rt::bus;
 use crate::menu::{Event, Input, Menu, MenuHandler, Row, RowKind, View};
 use crate::{Error, Game, Mod};
 
+/// How far to the right the menu goes where a counter stands in its corner (in the movie's own pixels, of
+/// which the picture is 3840 wide).
+const BESIDE_THE_COUNTER: f64 = 760.0;
+
 /// The menu movie (see `menu/Menu.hx`).
 static MENU_MOVIE: &[u8] = include_bytes!("../menu/menu.gfx");
 
@@ -1412,7 +1416,13 @@ impl MenuRuntime {
                 return; // the game runs the movie's first frame first: try again next call
             }
             match movie.show() {
-                Ok(()) => crate::log!("menu: on screen"),
+                Ok(()) => {
+                    crate::log!("menu: on screen");
+                    // EngineHook's own counter stands in the corner that the menu is drawn for, and over it.
+                    if viper_rt::win32::host_input() {
+                        let _ = movie.set("root.x", ui::Arg::Num(BESIDE_THE_COUNTER));
+                    }
+                }
                 Err(e) => {
                     crate::log!("menu: can't be shown: {e}");
                     self.failed = true;

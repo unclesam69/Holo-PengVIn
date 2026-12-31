@@ -10,5 +10,12 @@ repository.workspace = true
 viper-layout = { path = "../viper-layout" }
 libm = "0.2"
 
+libc = { version = "0.2", optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[features]
+# A mod that a host process loads as an ordinary library, on Windows too (EngineHook): the runtime on Rust's `std`,
+# as under PengVIn, instead of the freestanding image that VIper's patcher puts into the game.
+hosted = ["dep:libc"]

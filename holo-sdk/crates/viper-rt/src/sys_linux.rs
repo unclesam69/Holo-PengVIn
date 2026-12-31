@@ -1,5 +1,5 @@
-//! The OS layer on Linux (PengVIn): the same API as the Windows `sys.rs`, on Rust's `std` and
-//! `libc` instead of the game's import slots.
+//! The OS layer of a hosted mod (PengVIn on Linux, EngineHook on Windows): the same API as the
+//! freestanding `sys.rs`, on Rust's `std` and `libc` instead of the game's import slots.
 //!
 //! Paths stay UTF-16 [`WidePath`]s so the code above is unchanged. They are turned into Linux paths
 //! at the edge: `\` becomes `/`. [`exe_dir`] is the mod's data folder (set by the PengVIn glue
@@ -13,7 +13,9 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use core::sync::atomic::{AtomicBool, AtomicU32};
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -82,8 +84,15 @@ pub fn sleep_ms(ms: u32) {
 
 /// The kernel thread id (unique among live threads, as on Windows).
 pub fn thread_id() -> u32 {
-    // SAFETY: plain syscall without arguments.
-    unsafe { libc::gettid() as u32 }
+    // SAFETY: plain calls without arguments.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::gettid() as u32
+    }
+    #[cfg(windows)]
+    unsafe {
+        windows::GetCurrentThreadId()
+    }
 }
 
 static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -299,7 +308,7 @@ static BASE_DIR: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
 /// Sets the folder [`exe_dir`] reports (the mod's data folder under PengVIn).
 pub fn set_base_dir(dir: &std::path::Path) {
     let mut s = dir.to_string_lossy().into_owned();
-    if !s.ends_with('/') {
+    if !s.ends_with(['/', '\\']) {
         s.push('/');
     }
     *BASE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = s.encode_utf16().collect();
@@ -423,6 +432,7 @@ pub fn load_library(path: &WidePath, ansi: Option<&[u8]>) -> Option<usize> {
 
 // --- Process-wide memory ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 /// Commits `size` bytes of zeroed read-write memory at exactly `addr`; `false` if any of it is taken.
 pub fn alloc_at(addr: usize, size: usize) -> bool {
     // SAFETY: MAP_FIXED_NOREPLACE never replaces an existing mapping.
@@ -443,8 +453,48 @@ pub fn alloc_at(addr: usize, size: usize) -> bool {
         unsafe { libc::munmap(p, size) };
         return false;
     }
-    MAPS_STAMP.fetch_add(1, Ordering::Relaxed);
+    invalidate_maps();
     true
+}
+
+/// Commits `size` bytes of zeroed read-write memory at exactly `addr`; `false` if any of it is taken.
+#[cfg(windows)]
+pub fn alloc_at(addr: usize, size: usize) -> bool {
+    // SAFETY: a new reservation at a stated place never replaces an existing one.
+    let p = unsafe { windows::VirtualAlloc(addr as *mut c_void, size, 0x3000, 0x04) } as usize;
+    if p != 0 && p != addr {
+        // (The place was rounded down: not where the caller asked.)
+        unsafe { windows::VirtualFree(p as *mut c_void, 0, 0x8000) };
+    }
+    p == addr && p != 0
+}
+
+/// The Win32 calls of this module.
+#[cfg(windows)]
+mod windows {
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct MemoryBasicInformation {
+        pub base: usize,
+        pub allocation_base: usize,
+        pub allocation_protect: u32,
+        pub partition: u32,
+        pub size: usize,
+        pub state: u32,
+        pub protect: u32,
+        pub kind: u32,
+        pub pad: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentThreadId() -> u32;
+        pub fn VirtualAlloc(at: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+        pub fn VirtualFree(at: *mut c_void, size: usize, kind: u32) -> i32;
+        pub fn VirtualQuery(at: *const c_void, out: *mut MemoryBasicInformation, len: usize) -> usize;
+    }
 }
 
 /// What the OS says about the page at `addr`, with Windows `PAGE_*` protection values.
@@ -467,6 +517,190 @@ impl Region {
         self.committed && self.protect & 0x100 == 0 && self.protect & 0xF0 != 0
     }
 }
+
+pub use regions::{invalidate_maps, query, stop_maps};
+
+/// On Windows one address can be asked about by itself. But the system goes through every page of the region
+/// it lies in (3 microseconds for a megabyte), and the game has regions of gigabytes: with thousands of
+/// questions a frame the game stood still. So big regions are kept for a moment; small ones are always asked.
+#[cfg(windows)]
+mod regions {
+    use super::*;
+    use core::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    /// From this size on a region is kept. (Below it a question takes 15 microseconds at most.)
+    const BIG: usize = 4 << 20;
+    /// Kept this long (ms); a question after [`FRESH`] has it looked at again in the background.
+    const KEPT: u64 = 1000;
+    const FRESH: u64 = 250;
+
+    #[derive(Clone, Copy)]
+    struct Kept {
+        region: Region,
+        at_ms: u64,
+        /// It is being looked at again.
+        asked: bool,
+    }
+
+    /// By address; none over another.
+    static BIG_ONES: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+    /// What was let go in [`invalidate_maps`] must not come back from a question begun before.
+    static STAMP: AtomicUsize = AtomicUsize::new(0);
+    static WORKING: AtomicBool = AtomicBool::new(false);
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    fn big_ones() -> std::sync::MutexGuard<'static, Vec<Kept>> {
+        BIG_ONES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ask(addr: usize) -> Option<(Region, usize)> {
+        const COMMIT: u32 = 0x1000;
+        let mut m = windows::MemoryBasicInformation::default();
+        let len = core::mem::size_of_val(&m);
+        // SAFETY: the system writes `len` bytes at most.
+        let got = unsafe { windows::VirtualQuery(addr as *const c_void, &mut m, len) };
+        (got == len).then(|| (Region { base: m.base, size: m.size, committed: m.state == COMMIT, protect: m.protect }, m.allocation_base))
+    }
+
+    /// The answer begins at the page asked for, not where the region does: for a big one also the part
+    /// before it, if that is all one with it.
+    fn whole(addr: usize) -> Option<Region> {
+        let (r, start) = ask(addr)?;
+        if r.size < BIG || start == 0 || start >= r.base {
+            return Some(r);
+        }
+        match ask(start) {
+            Some((w, _)) if w.base + w.size == r.base + r.size && (w.committed, w.protect) == (r.committed, r.protect) => Some(w),
+            _ => Some(r),
+        }
+    }
+
+    fn at(all: &[Kept], addr: usize) -> Option<usize> {
+        let i = all.partition_point(|k| k.region.base + k.region.size <= addr);
+        all.get(i).filter(|k| k.region.base <= addr).map(|_| i)
+    }
+
+    fn keep(r: Region, stamp: usize) {
+        if r.size < BIG {
+            return;
+        }
+        let mut all = big_ones();
+        if STAMP.load(Ordering::Relaxed) != stamp {
+            return;
+        }
+        let now = now_ms();
+        let end = r.base + r.size;
+        all.retain(|k| (k.region.base >= end || k.region.base + k.region.size <= r.base) && now.saturating_sub(k.at_ms) < KEPT);
+        let i = all.partition_point(|k| k.region.base < r.base);
+        all.insert(i, Kept { region: r, at_ms: now, asked: false });
+    }
+
+    /// Looks at the regions marked for it, on a thread of its own.
+    fn look_again() {
+        if STOP.load(Ordering::Acquire) || WORKING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let started = std::thread::Builder::new().name("holo-maps".into()).spawn(|| {
+            let stamp = STAMP.load(Ordering::Relaxed);
+            let old: Vec<Region> = big_ones().iter().filter(|k| k.asked).map(|k| k.region).collect();
+            for r in old {
+                match ask(r.base).map(|a| a.0) {
+                    Some(new) if new.size >= BIG => keep(new, stamp),
+                    // It isn't there any more, or not in one piece.
+                    _ => big_ones().retain(|k| k.region.base != r.base),
+                }
+            }
+            WORKING.store(false, Ordering::Release);
+        });
+        if started.is_err() {
+            WORKING.store(false, Ordering::Release);
+        }
+    }
+
+    /// The region `addr` lies in.
+    pub fn query(addr: usize) -> Option<Region> {
+        let now = now_ms();
+        let stamp = STAMP.load(Ordering::Relaxed);
+        let mut again = false;
+        let found = {
+            let mut all = big_ones();
+            at(&all, addr).filter(|&i| now.saturating_sub(all[i].at_ms) < KEPT).map(|i| {
+                let k = &mut all[i];
+                if now.saturating_sub(k.at_ms) >= FRESH && !k.asked {
+                    k.asked = true;
+                    again = true;
+                }
+                k.region
+            })
+        };
+        if again {
+            look_again();
+        }
+        found.or_else(|| {
+            let r = whole(addr)?;
+            keep(r, stamp);
+            Some(r)
+        })
+    }
+
+    /// Lets go of what is kept, after a protection change or a new allocation.
+    pub fn invalidate_maps() {
+        let mut all = big_ones();
+        STAMP.fetch_add(1, Ordering::Relaxed);
+        all.clear();
+    }
+
+    /// Starts no more background looks and waits for the one under way.
+    pub fn stop_maps() {
+        STOP.store(true, Ordering::Release);
+        for _ in 0..500 {
+            if !WORKING.load(Ordering::Acquire) {
+                break;
+            }
+            sleep_ms(1);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn big_regions_are_asked_about_once() {
+            const SIZE: usize = 256 << 20;
+            // SAFETY: an allocation of our own, given back at the end.
+            unsafe {
+                let p = windows::VirtualAlloc(core::ptr::null_mut(), SIZE, 0x3000, 0x04) as usize;
+                assert!(p != 0);
+                core::ptr::write_bytes(p as *mut u8, 1, SIZE);
+                let far = p + SIZE - 100;
+                // Only what lies behind the address is gone through: near the end that is little.
+                assert!(query(far).unwrap().writable());
+                let r = query(p + SIZE / 2).unwrap();
+                assert!((r.base, r.size) == (p, SIZE) && r.writable());
+                let since = std::time::Instant::now();
+                for i in 0..20_000 {
+                    assert_eq!(query(p + i * 4096).unwrap().base, p);
+                }
+                // (Asked one by one that is 16 s.)
+                assert!(since.elapsed().as_millis() < 500, "{:?}", since.elapsed());
+                // Small ones are always seen as they are.
+                let own = 5u64;
+                assert!(query(&own as *const u64 as usize).unwrap().readable());
+                assert!(!query(0x10).is_some_and(|r| r.readable()));
+                windows::VirtualFree(p as *mut c_void, 0, 0x8000);
+                invalidate_maps();
+                assert!(!query(far).unwrap().readable());
+            }
+        }
+    }
+}
+
+/// On Linux the mappings are read as a whole and kept for a moment.
+#[cfg(target_os = "linux")]
+mod regions {
+use super::*;
 
 /// `r`/`w`/`x` to the matching Windows `PAGE_*` value.
 fn page_protect(r: bool, w: bool, x: bool) -> u32 {
@@ -590,4 +824,5 @@ pub fn query(addr: usize) -> Option<Region> {
 /// Drops the cached mappings, after a protection change or a new mapping.
 pub fn invalidate_maps() {
     MAPS_STAMP.fetch_add(1, Ordering::Relaxed);
+}
 }

@@ -39,9 +39,9 @@ pub mod log;
 pub mod math;
 pub mod pad;
 pub mod script;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", feature = "hosted")))]
 pub mod sys;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "hosted"))]
 #[path = "sys_linux.rs"]
 pub mod sys;
 pub mod ui;

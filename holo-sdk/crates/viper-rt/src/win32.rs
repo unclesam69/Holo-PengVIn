@@ -70,7 +70,7 @@ pub struct Win32Api {
     pub call_window_proc_w: unsafe extern "win64" fn(isize, Hwnd, u32, usize, isize) -> isize,
 }
 
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64", not(feature = "hosted")))]
 mod imp {
     use super::*;
     use alloc::vec::Vec;
@@ -526,11 +526,11 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "hosted"))]
 #[path = "win32_linux.rs"]
 mod imp;
-#[cfg(target_os = "linux")]
-pub use imp::{set_host, LinuxHost};
+#[cfg(any(target_os = "linux", feature = "hosted"))]
+pub use imp::{buffer_content, host_input, native_buffers, set_host, LinuxHost};
 
 #[cfg(not(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux")))]
 mod imp {
@@ -585,6 +585,22 @@ mod imp {
     pub fn xinput_get_state(_user_index: u32) -> Option<XInputState> {
         None
     }
+}
+
+/// Only a hosted mod can be told otherwise.
+#[cfg(not(any(target_os = "linux", feature = "hosted")))]
+pub fn native_buffers() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "linux", feature = "hosted")))]
+pub fn host_input() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "linux", feature = "hosted")))]
+pub fn buffer_content(_record: usize) -> Option<usize> {
+    None
 }
 
 #[cfg(any(all(target_os = "windows", target_arch = "x86_64"), target_os = "linux"))]
